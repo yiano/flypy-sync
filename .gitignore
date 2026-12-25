@@ -15,3 +15,7 @@ shadow.dict.yaml
 
 # Windows reserved device name (created accidentally), never commit
 CON
+
+# 一键配置生成的本地文件（含 WebDAV 密码，绝不能提交）
+flypy_sync.conf
+手机端一键配置.txt

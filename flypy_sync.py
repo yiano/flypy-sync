@@ -14,6 +14,9 @@
     FLYPY_CLOUD_SUBDIR 云端词库子目录名，默认「小鹤音形」
     FLYPY_PHONE_EXTRA_FILES 额外同步的手机端词库文件名，逗号分隔
     FLYPY_PHONE_FILES  要同步的手机端词库文件完整清单，逗号分隔（覆盖自动读取与追加）
+    FLYPY_WEBDAV_SERVER / FLYPY_WEBDAV_USER / FLYPY_WEBDAV_PASSWORD / FLYPY_WEBDAV_BASEDIR
+                        WebDAV 配置（优先于 ime.android.ini）
+  脚本同目录的 flypy_sync.conf 可写上述 FLYPY_* 键（KEY=VALUE），一键配置会生成它。
 
 双向路线（两条独立的单向通道，互不打架）：
 
@@ -47,6 +50,35 @@ import os
 import shutil
 import sys
 import glob
+
+# 脚本同目录的 flypy_sync.conf（可选，KEY=VALUE）作为环境变量的默认值；
+# 一键配置会写这个文件，这样普通用户不必手动设环境变量。
+CONFIG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "flypy_sync.conf")
+
+
+def load_local_config(path=CONFIG_FILE):
+    if not os.path.isfile(path):
+        return {}
+    cfg = {}
+    try:
+        with open(path, "rb") as f:
+            raw = f.read().decode("utf-8-sig", errors="replace")
+        for ln in raw.splitlines():
+            s = ln.strip()
+            if not s or s.startswith("#") or s.startswith(";") or "=" not in s:
+                continue
+            k, v = s.split("=", 1)
+            k, v = k.strip(), v.strip().strip('"').strip("'")
+            if k.startswith("FLYPY_") and v:
+                cfg[k] = v
+    except OSError:
+        return {}
+    for k, v in cfg.items():
+        os.environ.setdefault(k, v)
+    return cfg
+
+
+load_local_config()
 
 # ---------------------------------------------------------------- 路径配置
 
@@ -299,14 +331,28 @@ def _phone_file_list():
 
 
 def load_webdav(ini_path=None):
-    """从安卓端 ime.android.ini 的 [webdav] 段读配置"""
+    """读 WebDAV 配置：ime.android.ini 的 [webdav] 段 + FLYPY_WEBDAV_* 环境变量/配置覆盖。
+
+    环境变量（可由 flypy_sync.conf 提供）：
+      FLYPY_WEBDAV_SERVER / FLYPY_WEBDAV_USER / FLYPY_WEBDAV_PASSWORD / FLYPY_WEBDAV_BASEDIR
+    没有 ini 也可以用；有环境变量时以它为准。
+    """
+    cfg = {}
     path = ini_path or WEBDAV_INI
-    if not path or not os.path.exists(path):
-        raise SystemExit("找不到 WebDAV 配置文件: %s" % path)
-    cfg = read_ini_sections(path).get("webdav", {})
+    if path and os.path.exists(path):
+        cfg = dict(read_ini_sections(path).get("webdav", {}))
+    env_map = {
+        "server": "FLYPY_WEBDAV_SERVER",
+        "username": "FLYPY_WEBDAV_USER",
+        "password": "FLYPY_WEBDAV_PASSWORD",
+        "basedir": "FLYPY_WEBDAV_BASEDIR",
+    }
+    for key, env in env_map.items():
+        if os.environ.get(env):
+            cfg[key] = os.environ[env]
     for need in ("server", "username", "password"):
         if not cfg.get(need):
-            raise SystemExit("WebDAV 配置缺少 %s" % need)
+            raise SystemExit("WebDAV 配置缺少 %s（ime.android.ini 或 FLYPY_WEBDAV_* 环境变量）" % need)
     return cfg
 
 
