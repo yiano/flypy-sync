@@ -12,6 +12,8 @@
     FLYPY_PHONE_DIR    手机端词库的本地目录（坚果云同步的「小鹤音形」目录）
     FLYPY_WEBDAV_INI   手机端 ime.android.ini 路径（--remote 时读其中的 [webdav] 段）
     FLYPY_CLOUD_SUBDIR 云端词库子目录名，默认「小鹤音形」
+    FLYPY_PHONE_EXTRA_FILES 额外同步的手机端词库文件名，逗号分隔
+    FLYPY_PHONE_FILES  要同步的手机端词库文件完整清单，逗号分隔（覆盖自动读取与追加）
 
 双向路线（两条独立的单向通道，互不打架）：
 
@@ -129,6 +131,20 @@ PHONE_AUTO_NAME = "sys-autoword.txt"
 PHONE_MANUAL = os.path.join(PHONE_DIR, PHONE_USER_NAME) if PHONE_DIR else ""
 PHONE_AUTO = os.path.join(PHONE_DIR, PHONE_AUTO_NAME) if PHONE_DIR else ""
 PHONE_PC = os.path.join(PHONE_DIR, "pc词库.txt") if PHONE_DIR else ""
+# 额外要同步的手机端词库文件名（--extra-file 或 FLYPY_PHONE_EXTRA_FILES，逗号分隔）
+PHONE_EXTRA_FILES = []
+
+# ============================================================
+# 用户可改：手动指定要同步的手机端词库文件清单（按顺序，文件名）
+#   留空 [] 时自动：使用 ime.android.ini 的 sysuserpath / sysautowordpath
+# 也可以不改这里，改设环境变量 FLYPY_PHONE_FILES（逗号分隔）；
+# 环境变量优先于本变量。设了显式清单后，--extra-file / --no-auto 不再追加/过滤。
+# 例：PHONE_SYNC_FILES = ["手动词库.txt", "自动词库.txt", "小鹤专用词库.txt"]
+# ============================================================
+PHONE_SYNC_FILES = []
+
+# 最终生效的手机端词库文件清单（main 里根据上面的配置/ini填充）
+PHONE_FILES = []
 
 # 实际"读"手机端词库的目录。默认就是本地坚果云同步目录；
 # 用 --remote 时会被换成刚下载的缓存目录，保证读到的是云端最新版本。
@@ -268,6 +284,20 @@ def apply_phone_filenames(user_name=None, auto_name=None):
         PHONE_AUTO = os.path.join(PHONE_DIR, PHONE_AUTO_NAME)
 
 
+def _phone_file_list():
+    """返回最终要同步的手机端词库文件名清单（去重、保序）。"""
+    if PHONE_FILES:
+        names = list(PHONE_FILES)
+    else:
+        names = [PHONE_USER_NAME, PHONE_AUTO_NAME] + list(PHONE_EXTRA_FILES)
+    out = []
+    for n in names:
+        n = str(n).strip()
+        if n and n not in out:
+            out.append(n)
+    return out
+
+
 def load_webdav(ini_path=None):
     """从安卓端 ime.android.ini 的 [webdav] 段读配置"""
     path = ini_path or WEBDAV_INI
@@ -325,16 +355,21 @@ class Cloud:
 def cloud_pull_files(cfg, out, dry_run=False):
     """把手机端两个词库下载到本地缓存目录，返回目录路径"""
     cloud = Cloud(cfg)
-    names = (PHONE_USER_NAME, PHONE_AUTO_NAME)
+    names = _phone_file_list()
     if dry_run:
-        log("  [云端] (dry-run) 将从 %s 拉取 %s / %s" % ((cloud.base,) + names), out)
+        log("  [云端] (dry-run) 将从 %s 拉取 %s" % (cloud.base, " / ".join(names)), out)
         return CLOUD_CACHE
     os.makedirs(CLOUD_CACHE, exist_ok=True)
     got = 0
+    missing_hint = False
     for name in names:
         data = cloud.get(name)
         if data is None:
             log("  [云端] 云端没有 %s，跳过" % name, out)
+            if not missing_hint:
+                log("        如果手机端有该文件却没传上来：请检查手机端 ime.android.ini [webdav] 的", out)
+                log("        upwhitefilter（上传白名单）是否放行它，例如写成 *词库.txt 或列出文件名", out)
+                missing_hint = True
             continue
         dest = os.path.join(CLOUD_CACHE, name)
         with open(dest, "wb") as f:
@@ -651,15 +686,25 @@ def apply_pc(out, dry_run=False):
 
 def collect_phone(with_auto=True, src_dir=None):
     d = src_dir or PHONE_SRC_DIR
-    manual, meta_m = read_phone(os.path.join(d, PHONE_USER_NAME))
-    info = {"manual": manual, "meta": meta_m, "auto": {}}
-    if with_auto:
-        auto, meta_a = read_phone(os.path.join(d, PHONE_AUTO_NAME))
-        info["auto"] = auto
-    merged = dict(manual)
-    for k, v in info["auto"].items():
-        merged.setdefault(k, v)
+    names = _phone_file_list()
+    if not with_auto:
+        names = [n for n in names if n != PHONE_AUTO_NAME]
+    info = {"files": {}, "merged": {}, "auto": {}, "manual": {}, "extras": {}}
+    for name in names:
+        entries, meta = read_phone(os.path.join(d, name))
+        info["files"][name] = (entries, meta)
+    merged = {}
+    rank = {ADD: 0, PIN: 1, DEL: 2}
+    for name in names:
+        entries = info["files"][name][0]
+        for k, v in entries.items():
+            if k not in merged or rank.get(v, 0) > rank.get(merged[k], 0):
+                merged[k] = v
     info["merged"] = merged
+    info["auto"] = info["files"].get(PHONE_AUTO_NAME, ({}, {}))[0]
+    info["manual"] = info["files"].get(PHONE_USER_NAME, ({}, {}))[0]
+    info["extras"] = {n: info["files"][n] for n in names
+                      if n not in (PHONE_USER_NAME, PHONE_AUTO_NAME)}
     return info
 
 
@@ -676,8 +721,9 @@ def cmd_status(args, out):
     pc_del = sum(1 for v, _ in pc_shadow.values() if v == DEL)
 
     log("=== 手机端 (%s) ===" % (args._src_dir or PHONE_DIR), out)
-    log("  %s: %d 条   %s: %d 条" % (PHONE_USER_NAME, len(phone["manual"]),
-                                    PHONE_AUTO_NAME, len(phone["auto"])), out)
+    for name, (entries, meta) in phone["files"].items():
+        note = "" if meta.get("exists", True) else "  (文件不存在，跳过)"
+        log("  %s: %d 条%s" % (name, len(entries), note), out)
     log("  加词 %d / 删词 %d / 首选 %d" % (ph_add, ph_del, ph_pin), out)
     log("  pc词库.txt: %s" % ("存在 %d 条" % len(read_phone(PHONE_PC)[0]) if os.path.exists(PHONE_PC) else "尚未创建"), out)
 
@@ -764,10 +810,9 @@ def cmd_push(args, out):
     pc_adds, _, _ = read_pc_user(PC_USER)
     pc_shadow, _ = read_pc_shadow(PC_SHADOW)
     phone = collect_phone(not args.no_auto, args._src_dir)
-    on_phone = set(phone["merged"]) | set(phone["auto"])
+    on_phone = set(phone["merged"])
     # 手机端每个词条的状态：add / pin / del；没有该词则为 None
-    phone_act = dict(phone["auto"])
-    phone_act.update(phone["merged"])
+    phone_act = dict(phone["merged"])
 
     allexp = {}
     # 1) 加词：手机端完全没有该词才推
@@ -834,7 +879,24 @@ def main():
     ap.add_argument("--remote", action="store_true",
                     help="走 WebDAV 直连云端（不依赖坚果云客户端，读到的一定是最新版本）")
     ap.add_argument("--ini", default=None, help="指定 ime.android.ini 路径（读 WebDAV 账号）")
+    ap.add_argument("--extra-file", action="append", default=[],
+                    help="额外要同步的手机端词库文件名，可重复；也可用环境变量 FLYPY_PHONE_EXTRA_FILES（逗号分隔）")
     args = ap.parse_args()
+    global PHONE_EXTRA_FILES
+    extra = []
+    env_extra = os.environ.get("FLYPY_PHONE_EXTRA_FILES", "")
+    for part in env_extra.replace(";", ",").split(","):
+        if part.strip():
+            extra.append(part.strip())
+    for part in args.extra_file:
+        if part and part.strip():
+            extra.append(part.strip())
+    seen = set()
+    PHONE_EXTRA_FILES = []
+    for n in extra:
+        if n not in seen and n not in (PHONE_USER_NAME, PHONE_AUTO_NAME):
+            seen.add(n)
+            PHONE_EXTRA_FILES.append(n)
     args._src_dir = None
     args._cloud = None
     args._out_pc = None
@@ -843,6 +905,34 @@ def main():
     # 手机端两个词库文件的名字以 ime.android.ini 的 sysuserpath / sysautowordpath 为准
     ini_path = args.ini or WEBDAV_INI
     apply_phone_filenames(*load_phone_filenames(ini_path))
+
+    # 决定最终要同步的手机端词库文件清单：
+    # 显式清单（环境变量 FLYPY_PHONE_FILES > 脚本里的 PHONE_SYNC_FILES）优先；
+    # 否则用自动读取的 sysuserpath / sysautowordpath + --extra-file 追加。
+    global PHONE_FILES
+    explicit = []
+    env_files = os.environ.get("FLYPY_PHONE_FILES", "")
+    if env_files.strip():
+        explicit = [s.strip() for s in env_files.replace(";", ",").split(",") if s.strip()]
+    elif PHONE_SYNC_FILES:
+        for item in PHONE_SYNC_FILES:
+            for s in str(item).replace(";", ",").split(","):
+                if s.strip():
+                    explicit.append(s.strip())
+    if explicit:
+        PHONE_FILES = []
+        for n in explicit:
+            if n not in PHONE_FILES:
+                PHONE_FILES.append(n)
+    else:
+        auto = [PHONE_USER_NAME]
+        if not args.no_auto:
+            auto.append(PHONE_AUTO_NAME)
+        auto += list(PHONE_EXTRA_FILES)
+        PHONE_FILES = []
+        for n in auto:
+            if n not in PHONE_FILES:
+                PHONE_FILES.append(n)
 
     if not PC_DATA or not os.path.isdir(PC_DATA):
         sys.exit("找不到 PC 词库目录。请设置环境变量 FLYPY_PC_ROOT 指向清风便携版的 WindInput 目录，\n"
@@ -860,6 +950,8 @@ def main():
     # sync/pull 先把云端词库下载到缓存目录，后续一律读缓存，避免中途云端变化
     if args.remote and args.action in ("pull", "sync", "status", "push"):
         log("[云端] %s" % Cloud(args._cloud).base, out)
+        log("[提示] 手机端 WebDAV：upwhitefilter 需放行 %s；downwhitefilter 需放行 pc词库.txt"
+            % ", ".join(PHONE_FILES), out)
         args._src_dir = cloud_pull_files(args._cloud, out, args.dry_run)
         args._out_pc = os.path.join(args._src_dir, "pc词库.txt")
         args._remote_out = True

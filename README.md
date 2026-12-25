@@ -42,6 +42,37 @@ sysautowordpath=自动词库.txt
 
 脚本读不到 `ime.android.ini` 时会退回出厂默认名 `2.3.用户词库.txt` / `sys-autoword.txt`。
 
+## 自定义要同步的手机端词库文件
+
+除了 `sysuserpath` / `sysautowordpath` 两个文件，也可以把其他想同步的词库（例如 `小鹤专用词库.txt`、`小鹤引导词库.txt`）加进来。有三种方式，优先级从高到低：
+
+**方式一：改脚本顶部的变量**（适合不懂环境变量的人，改完直接双击/计划任务跑）
+
+```python
+# 在 flypy_sync.py 顶部
+PHONE_SYNC_FILES = ["手动词库.txt", "自动词库.txt", "小鹤专用词库.txt"]
+```
+
+留空 `[]` 表示自动使用 `ime.android.ini` 里的 `sysuserpath` / `sysautowordpath`。设了显式清单后，`--extra-file` 和 `--no-auto` 不再参与追加/过滤。
+
+**方式二：环境变量** `FLYPY_PHONE_FILES`（逗号分隔）——同样覆盖自动读取：
+
+```cmd
+setx FLYPY_PHONE_FILES "手动词库.txt,自动词库.txt,小鹤专用词库.txt"
+```
+
+**方式三：在自动清单上追加**（不想覆盖自动读取时）：
+
+```cmd
+python flypy_sync.py sync --remote --extra-file 小鹤专用词库.txt
+```
+
+或环境变量 `FLYPY_PHONE_EXTRA_FILES=小鹤专用词库.txt`。
+
+这些文件都从同一目录读取（本地坚果云镜像目录，或 `--remote` 时的云端下载缓存）。文件不存在会显示「文件不存在，跳过」，不会报错。**不开自动造词的人**天然兼容：`sys-autoword.txt` 不存在时自动跳过，也可以直接用方式一定制清单或者加 `--no-auto`。
+
+注意：这几份手机端文件都是 **手机 → PC** 的只读来源，PC 的改动仍然只写进 `pc词库.txt` 这一个文件；`pc词库.txt` 名字固定，不要跟上面清单混在一起。
+
 ## WebDAV 上传/下载白名单（过滤器）
 
 脚本自己用 WebDAV 直连上传下载（`--remote`），**不受手机端过滤器影响**；过滤器管的是**手机 App 自己**的云同步，决定了：
@@ -58,11 +89,13 @@ downblockfilter=-win.txt
 downwhitefilter=.
 ```
 
+脚本每次 `--remote` 会打印一行提示，列出当前清单以及 `upwhitefilter` / `downwhitefilter` 需要放行的文件；若云端缺少某个清单文件，也会提示去检查 `upwhitefilter`。
+
 需要保证：
 
 | 部分 | 要求 |
 |---|---|
-| `upwhitefilter` | 要包含**你的用户词库文件名**和**自动词库文件名**。`词库.txt` 这类后缀写法通常能覆盖 `2.3.用户词库.txt`、`手动词库.txt`，但**默认名 `sys-autoword.txt` 不以「词库」结尾**，可能传不上去 —— 要么把自动造词文件改名成以 `词库.txt` 结尾（如 `自动词库.txt`），要么把它加入 `upwhitefilter`。 |
+| `upwhitefilter` | 要包含**当前要同步的全部手机端词库文件名**（用户词库、自动词库、以及你加进清单的其他词库）。`词库.txt` 这类后缀写法通常能覆盖 `2.3.用户词库.txt`、`手动词库.txt`，但**默认名 `sys-autoword.txt` 不以「词库」结尾**，可能传不上去 —— 要么把自动造词文件改名成以 `词库.txt` 结尾（如 `自动词库.txt`），要么把它加入 `upwhitefilter`；额外加进清单的文件同理。 |
 | `downwhitefilter` | 要让 `pc词库.txt` 能下载。默认的 `.` 含义不明确；若手机端没收到 `pc词库.txt`，请改成 `*.*` 或显式写 `pc词库.txt`。 |
 | `downblockfilter` | 不能挡住 `pc词库.txt`。默认 `-win.txt` 只挡 `-win.txt` 结尾的文件，不影响 `pc词库.txt`。 |
 | 文件名含「词库」 | 用户词库改名后也要以 `词库.txt` 结尾，或同步更新 `upwhitefilter`。 |
@@ -115,6 +148,8 @@ setx FLYPY_PHONE_DIR "C:\Users\你的用户名\Nutstore\1\ccflypy\小鹤音形"
 | `FLYPY_PC_DATA` | 直接指向 `userdata\data\flypy` 目录（可替代上一项） |
 | `FLYPY_PHONE_DIR` | 手机端词库的本地目录（坚果云同步的「小鹤音形」目录） |
 | `FLYPY_WEBDAV_INI` | 手机端 `ime.android.ini` 的路径（读 `[webdav]` 凭据和 `[ime]` 词库文件名） |
+| `FLYPY_PHONE_FILES` | 要同步的手机端词库文件完整清单，逗号分隔（设了就覆盖自动读取与追加） |
+| `FLYPY_PHONE_EXTRA_FILES` | 在自动清单基础上追加的词库文件名，逗号分隔 |
 | `FLYPY_CLOUD_SUBDIR` | 云端词库子目录名，默认「小鹤音形」 |
 
 WebDAV 凭据不在脚本里，而是运行时从 `ime.android.ini` 的 `[webdav]` 段读取（`server`、`username`、`password`，以及可选的 `basedir`）。可用 `--ini` 指定文件路径。
@@ -151,7 +186,8 @@ python flypy_sync.py sync       pull + push 一次做完
 | `--dry-run` | 只报告，不落盘 |
 | `--report <文件>` | 把详细清单写到 UTF-8 文件（Windows 终端代码页不是 UTF-8 时中文易乱码） |
 | `--no-backup` | 跳过写前的自动备份（默认备份到脚本目录 `_backup/`） |
-| `--no-auto` | 忽略手机端自动词库文件 |
+| `--no-auto` | 忽略自动读取的 `sysautowordpath` 文件（自动清单模式下有效） |
+| `--extra-file <文件名>` | 额外追加一个手机端词库文件，可重复；或环境变量 `FLYPY_PHONE_EXTRA_FILES` |
 
 Windows 下可直接双击 `同步.bat`（等价于 `sync --remote`）；加 `/quiet` 可用于计划任务：
 
@@ -175,6 +211,7 @@ schtasks /Create /TN "FlypyDictSync" /TR "\"D:\你的脚本目录\同步.bat\" /
 3. **加词面板的自动编码可能出错**：当词中包含「出简让全」的字时，面板可能退回全拼码（如「柯南」变成 `kena` 而不是 `kenj`）。在加词面板里 `Ctrl+Enter` 手动改码，或临时开启「初学词库」。
 4. **PC 端 `shadow.dict.yaml` 的删除字面量必须是 `delete`**（`del` 无效）。
 5. **`pc词库.txt` 的 `#删`/`#固` 标记**依赖手机端辅助词库对该标记的支持，已在当前版本实测可用；不同手机版本可能行为不同。
+7. 额外加进清单的手机端词库文件只用于读取（手机 → PC）；它们没有被推送回手机，避免覆盖手机端自己的文件。
 6. 脚本目前针对 Windows；`同步.bat` 和热生效调用的是 Windows 上的 `wind_input.exe`。
 
 ## 许可
