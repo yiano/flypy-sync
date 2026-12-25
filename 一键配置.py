@@ -148,6 +148,17 @@ def main():
             print("  密码不能为空。")
             password = _ask("  WebDAV 密码/应用密码", "")
 
+    # 自动同步间隔（小时）：手机端 webdav-delay，默认 24；原版默认是关闭自动同步(auto=0)
+    while True:
+        delay_s = _ask("  自动同步间隔（小时）", "24")
+        try:
+            delay = int(delay_s)
+            if delay <= 0:
+                raise ValueError
+            break
+        except ValueError:
+            print("  请输入正整数，例如 24。")
+
     # 手机端词库文件名：优先用 ime.android.ini 的值，否则用出厂默认
     user_file = ime.get("sysuserpath") or "2.3.用户词库.txt"
     auto_file = ime.get("sysautowordpath") or "sys-autoword.txt"
@@ -187,18 +198,19 @@ def main():
         ("webdav-downblockfilter", "-win.txt|ime.android.ini"),
         ("webdav-downwhitefilter", "*.*"),
         ("webdav-auto", "1"),
-        ("webdav-delay", "48"),
+        ("webdav-delay", str(delay)),
         ("assist_3_mb-%s" % assist_slot, "pc词库.txt"),
         ("assoc_mb-%s" % assoc_slot, "pc词库.txt"),
     ]
     settings = ";".join("%s=%s" % (k, v) for k, v in pairs)
-    cmd_line = "$cmd(set(%s),[小鹤同步一键配置])\tolpv" % settings
+    cmd_line = "$cmd(set(%s),[同步配置])\tolpv" % settings
 
     snippet_path = os.path.join(HERE, "手机端一键配置.txt")
     snippet = (
         "-- ===== 小鹤音形双端同步 · 一键配置（AI 生成）=====\n"
         "-- 用法：把下面以 $cmd 开头、以 olpv 结尾的那一行，复制到手机输入法用户词库文件的末尾保存，\n"
-        "--       然后在手机输入法里依次打 oiz（重载词库）、olpv（选「小鹤同步一键配置」）。\n"
+        "--       然后在手机输入法里依次打 oiz（重载词库）、olpv（选「同步配置」）。\n"
+        "--       之后手机打 otbu 可立刻手动同步一次（或等自动同步）。\n"
         "-- 注意：本文件含 WebDAV 密码，不要发给别人。\n"
         + cmd_line + "\n"
     )
@@ -236,8 +248,8 @@ def main():
     print("  1. 把「手机端一键配置.txt」里以 $cmd 开头的那一行，复制到手机输入法用户词库文件末尾")
     print("     （出厂默认是内词库 2.3.用户词库.txt；用输入法自带的用户词库编辑入口也可以）")
     print("  2. 保存后，在手机输入法里打 oiz（重载词库）")
-    print("  3. 再打 olpv，选择「小鹤同步一键配置」执行")
-    print("  4. 手机端手动触发一次同步（或等待自动同步），然后电脑上双击 同步.bat 测试")
+    print("  3. 再打 olpv，选择「同步配置」执行")
+    print("  4. 手机端打 otbu 立刻同步一次（或等自动同步），然后电脑上双击 同步.bat 测试")
     print()
     input("按回车退出...")
 
