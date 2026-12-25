@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+_backup/
+_cloud/
+_logs/
+*.log
+*.bak
+ime.android.ini
+手动词库.txt
+自动词库.txt
+pc词库.txt
+user.dict.yaml
+shadow.dict.yaml
+*.dict.yaml
