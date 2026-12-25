@@ -15,14 +15,16 @@
 
 双向路线（两条独立的单向通道，互不打架）：
 
-  手机 -> PC : 手动词库.txt / 自动词库.txt
+  手机 -> PC : 手机端用户词库 / 自动词库
+             文件名从 ime.android.ini 的 sysuserpath / sysautowordpath 读取
+             （出厂默认：2.3.用户词库.txt / sys-autoword.txt）
                ==> WindInput\\userdata\\data\\flypy\\user.dict.yaml   (加词)
                ==> WindInput\\userdata\\data\\flypy\\shadow.dict.yaml (删词 / 固顶)
 
   PC -> 手机 : user.dict.yaml / shadow.dict.yaml
                ==> 坚果云目录\\pc词库.txt   (手机端作为辅助词库 file7 加载)
 
-  因为 PC 只读 手动词库.txt、只写 pc词库.txt，手机端只写 手动词库.txt、
+  因为 PC 只读手机端用户词库、只写 pc词库.txt，手机端只写用户词库、
   只读 pc词库.txt，两边各写各的文件，不会互相覆盖。
 
 用法：
@@ -33,7 +35,7 @@
   附加参数：
     --dry-run          只报告，不落盘
     --no-backup        跳过备份（默认会备份到 _backup 目录）
-    --no-auto          不读 自动词库.txt
+    --no-auto          不读手机端自动词库
     --report 文件      把详细清单写到 UTF-8 文件（终端是 GBK，中文容易乱码）
 """
 
@@ -120,8 +122,12 @@ PC_USER = os.path.join(PC_DATA, "user.dict.yaml") if PC_DATA else ""
 PC_SHADOW = os.path.join(PC_DATA, "shadow.dict.yaml") if PC_DATA else ""
 
 PHONE_DIR = _detect_phone_dir()
-PHONE_MANUAL = os.path.join(PHONE_DIR, "手动词库.txt") if PHONE_DIR else ""
-PHONE_AUTO = os.path.join(PHONE_DIR, "自动词库.txt") if PHONE_DIR else ""
+# 手机端两个词库文件的名字默认取小鹤音形安卓版的出厂名；
+# 实际运行时优先从 ime.android.ini 的 sysuserpath / sysautowordpath 读取（见 main）。
+PHONE_USER_NAME = "2.3.用户词库.txt"
+PHONE_AUTO_NAME = "sys-autoword.txt"
+PHONE_MANUAL = os.path.join(PHONE_DIR, PHONE_USER_NAME) if PHONE_DIR else ""
+PHONE_AUTO = os.path.join(PHONE_DIR, PHONE_AUTO_NAME) if PHONE_DIR else ""
 PHONE_PC = os.path.join(PHONE_DIR, "pc词库.txt") if PHONE_DIR else ""
 
 # 实际"读"手机端词库的目录。默认就是本地坚果云同步目录；
@@ -215,22 +221,59 @@ CLOUD_SUBDIR = os.environ.get("FLYPY_CLOUD_SUBDIR", "小鹤音形")
 CLOUD_CACHE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_cloud")
 
 
-def load_webdav(ini_path=None):
-    """从安卓端 ime.android.ini 的 [webdav] 段读配置"""
-    path = ini_path or WEBDAV_INI
-    if not os.path.exists(path):
-        raise SystemExit("找不到 WebDAV 配置文件: %s" % path)
+def read_ini_sections(path):
+    """读一个 ini 文件，返回 {段名: {键: 值}}（# 和 -- 开头的行忽略）"""
     with open(path, "rb") as f:
         raw = f.read().decode("utf-8-sig", errors="replace")
-    cfg, cur = {}, None
+    sections, cur = {}, None
     for ln in raw.splitlines():
         s = ln.strip()
         if s.startswith("[") and s.endswith("]"):
             cur = s[1:-1].strip()
+            sections.setdefault(cur, {})
             continue
-        if cur == "webdav" and "=" in s and not s.startswith("#"):
+        if not s or s.startswith("#") or s.startswith("--") or "=" not in s:
+            continue
+        if cur is not None:
             k, v = s.split("=", 1)
-            cfg[k.strip()] = v.strip()
+            sections[cur][k.strip()] = v.strip()
+    return sections
+
+
+def load_phone_filenames(ini_path=None):
+    """从 ime.android.ini 的 [ime] 段读手机端两个词库文件名。
+
+    sysuserpath     规则加删词的目标文件（出厂默认 2.3.用户词库.txt）
+    sysautowordpath 自动造词文件（出厂默认 sys-autoword.txt）
+    """
+    path = ini_path or WEBDAV_INI
+    if not path or not os.path.exists(path):
+        return PHONE_USER_NAME, PHONE_AUTO_NAME
+    try:
+        ime = read_ini_sections(path).get("ime", {})
+    except OSError:
+        return PHONE_USER_NAME, PHONE_AUTO_NAME
+    return (ime.get("sysuserpath") or PHONE_USER_NAME,
+            ime.get("sysautowordpath") or PHONE_AUTO_NAME)
+
+
+def apply_phone_filenames(user_name=None, auto_name=None):
+    global PHONE_USER_NAME, PHONE_AUTO_NAME, PHONE_MANUAL, PHONE_AUTO
+    if user_name:
+        PHONE_USER_NAME = user_name
+    if auto_name:
+        PHONE_AUTO_NAME = auto_name
+    if PHONE_DIR:
+        PHONE_MANUAL = os.path.join(PHONE_DIR, PHONE_USER_NAME)
+        PHONE_AUTO = os.path.join(PHONE_DIR, PHONE_AUTO_NAME)
+
+
+def load_webdav(ini_path=None):
+    """从安卓端 ime.android.ini 的 [webdav] 段读配置"""
+    path = ini_path or WEBDAV_INI
+    if not path or not os.path.exists(path):
+        raise SystemExit("找不到 WebDAV 配置文件: %s" % path)
+    cfg = read_ini_sections(path).get("webdav", {})
     for need in ("server", "username", "password"):
         if not cfg.get(need):
             raise SystemExit("WebDAV 配置缺少 %s" % need)
@@ -282,12 +325,13 @@ class Cloud:
 def cloud_pull_files(cfg, out, dry_run=False):
     """把手机端两个词库下载到本地缓存目录，返回目录路径"""
     cloud = Cloud(cfg)
+    names = (PHONE_USER_NAME, PHONE_AUTO_NAME)
     if dry_run:
-        log("  [云端] (dry-run) 将从 %s 拉取 手动词库.txt / 自动词库.txt" % cloud.base, out)
+        log("  [云端] (dry-run) 将从 %s 拉取 %s / %s" % ((cloud.base,) + names), out)
         return CLOUD_CACHE
     os.makedirs(CLOUD_CACHE, exist_ok=True)
     got = 0
-    for name in ("手动词库.txt", "自动词库.txt"):
+    for name in names:
         data = cloud.get(name)
         if data is None:
             log("  [云端] 云端没有 %s，跳过" % name, out)
@@ -295,7 +339,7 @@ def cloud_pull_files(cfg, out, dry_run=False):
         dest = os.path.join(CLOUD_CACHE, name)
         with open(dest, "wb") as f:
             f.write(data)
-        old = os.path.join(PHONE_DIR, name)
+        old = os.path.join(PHONE_DIR, name) if PHONE_DIR else ""
         tag = ""
         if os.path.exists(old):
             with open(old, "rb") as f:
@@ -607,10 +651,10 @@ def apply_pc(out, dry_run=False):
 
 def collect_phone(with_auto=True, src_dir=None):
     d = src_dir or PHONE_SRC_DIR
-    manual, meta_m = read_phone(os.path.join(d, "手动词库.txt"))
+    manual, meta_m = read_phone(os.path.join(d, PHONE_USER_NAME))
     info = {"manual": manual, "meta": meta_m, "auto": {}}
     if with_auto:
-        auto, meta_a = read_phone(os.path.join(d, "自动词库.txt"))
+        auto, meta_a = read_phone(os.path.join(d, PHONE_AUTO_NAME))
         info["auto"] = auto
     merged = dict(manual)
     for k, v in info["auto"].items():
@@ -632,7 +676,8 @@ def cmd_status(args, out):
     pc_del = sum(1 for v, _ in pc_shadow.values() if v == DEL)
 
     log("=== 手机端 (%s) ===" % (args._src_dir or PHONE_DIR), out)
-    log("  手动词库: %d 条   自动词库: %d 条" % (len(phone["manual"]), len(phone["auto"])), out)
+    log("  %s: %d 条   %s: %d 条" % (PHONE_USER_NAME, len(phone["manual"]),
+                                    PHONE_AUTO_NAME, len(phone["auto"])), out)
     log("  加词 %d / 删词 %d / 首选 %d" % (ph_add, ph_del, ph_pin), out)
     log("  pc词库.txt: %s" % ("存在 %d 条" % len(read_phone(PHONE_PC)[0]) if os.path.exists(PHONE_PC) else "尚未创建"), out)
 
@@ -794,6 +839,10 @@ def main():
     args._cloud = None
     args._out_pc = None
     args._remote_out = False
+
+    # 手机端两个词库文件的名字以 ime.android.ini 的 sysuserpath / sysautowordpath 为准
+    ini_path = args.ini or WEBDAV_INI
+    apply_phone_filenames(*load_phone_filenames(ini_path))
 
     if not PC_DATA or not os.path.isdir(PC_DATA):
         sys.exit("找不到 PC 词库目录。请设置环境变量 FLYPY_PC_ROOT 指向清风便携版的 WindInput 目录，\n"

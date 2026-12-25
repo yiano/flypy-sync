@@ -12,3 +12,6 @@ pc词库.txt
 user.dict.yaml
 shadow.dict.yaml
 *.dict.yaml
+
+# Windows reserved device name (created accidentally), never commit
+CON
