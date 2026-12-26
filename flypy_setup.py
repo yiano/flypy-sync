@@ -7,12 +7,13 @@
   2. 生成手机端“一键配置”文本（含 WebDAV 设置、白名单、pc词库挂载位置）
   3. 可选地创建每天 09:30 的自动同步计划任务
 
-用法：双击 一键配置.bat，或 python 一键配置.py
+用法：双击 一键配置.bat，或 python flypy_setup.py
 """
 import os
 import sys
 import subprocess
 import importlib.util
+import fnmatch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -58,6 +59,43 @@ def _ask_path(prompt, default=None, check=None):
         return p
 
 
+def _ask_optional_path(prompt, default=None, check=None):
+    """和 _ask_path 一样，但允许直接回车/输入 - 跳过（返回空字符串）。"""
+    s = _ask(prompt, default or "")
+    s = s.strip().strip('"').strip("'")
+    if not s or s.lower() in ("-", "skip", "跳过", "无", "没有"):
+        return ""
+    p = os.path.abspath(s)
+    if check and not check(p):
+        print("  路径无效（%s），请重新输入。" % p)
+        return _ask_optional_path(prompt, default, check)
+    return p
+
+
+DEFAULT_WEBDAV_FILTERS = {
+    "upblockfilter": "binary-mbs|skins|.merge|.bak",
+    "upwhitefilter": "词库.txt",
+    "downblockfilter": "-win.txt",
+    "downwhitefilter": ".",
+}
+
+
+def _merge_filter(existing, names):
+    """保留原有过滤器条目，只把未被现有规则覆盖的文件名追加进去。"""
+    parts = [p.strip() for p in (existing or "").split("|") if p.strip()]
+    for n in names:
+        if n and not any(fnmatch.fnmatch(n, p) for p in parts):
+            parts.append(n)
+    return "|".join(parts)
+
+
+def _filter_matches(filter_value, name):
+    for p in [x.strip() for x in (filter_value or "").split("|") if x.strip()]:
+        if p == name or fnmatch.fnmatch(name, p):
+            return p
+    return None
+
+
 def _pick_slot(section, start, end):
     """在 [assist_3_mb] / [assoc_mb] 段里找放 pc词库.txt 的位置。
     已配置过则沿用；否则用第一个空位（默认 ini 里 assist_3_mb 是 file5，assoc_mb 是 file11）。"""
@@ -76,7 +114,7 @@ def main():
     print()
     print("========== 小鹤音形双端同步 一键配置（AI 生成） ==========")
     print("前提：本机已装清风输入法（小鹤音形方案）；手机端装小鹤音形安卓版。")
-    print("如需使用 WebDAV 同步，请先在坚果云开通第三方应用权限并拿到「应用密码」（不是登录密码）。")
+    print("如需使用 WebDAV 同步，请准备 WebDAV 地址、账号和密码（坚果云需在网页「第三方应用管理」添加「应用密码」，不是登录密码；其他 WebDAV 服务填对应信息）。")
     print()
 
     fs = _load_fs()
@@ -94,22 +132,59 @@ def main():
         pc_root = _ask_path("  请输入 WindInput 目录路径", None,
                             lambda p: os.path.isdir(os.path.join(p, "userdata", "data", "flypy")))
 
-    # ---------- 2. 手机词库本地目录 ----------
+    # ---------- 2. 手机配置文件 ime.android.ini ----------
     phone_detected = fs._detect_phone_dir()
     print()
-    print("[2/4] 手机词库目录（坚果云同步的「小鹤音形」目录，里面有 ime.android.ini）")
+    print("[2/4] 手机端配置文件 ime.android.ini")
+    ini_path = ""
+    phone_dir = ""
     if phone_detected and os.path.isdir(phone_detected):
-        print("  自动检测到：", phone_detected)
-        phone_dir = _ask_path("  回车使用，或输入/粘贴新的目录路径",
-                              phone_detected,
-                              lambda p: os.path.isdir(p))
+        cand = os.path.join(phone_detected, "ime.android.ini")
+        if os.path.isfile(cand):
+            print("  自动检测到：", cand)
+            s = _ask("  回车使用，或输入其他 ime.android.ini 路径（也可输入所在目录），输入 - 跳过", cand)
+            s = s.strip().strip('"').strip("'")
+            if s.lower() not in ("-", "skip", "跳过"):
+                p = os.path.abspath(s)
+                if os.path.isdir(p):
+                    p = os.path.join(p, "ime.android.ini")
+                if os.path.isfile(p):
+                    ini_path = p
+                else:
+                    print("  路径不存在：", p)
+        else:
+            print("  检测到手机词库目录，但里面没有 ime.android.ini（默认配置下这是正常的）。")
     else:
-        print("  未自动找到（例如还没用坚果云同步过）。")
-        phone_dir = _ask_path("  请输入手机词库目录路径", None, lambda p: os.path.isdir(p))
+        print("  电脑上没有自动检测到 ime.android.ini。")
+    if not ini_path:
+        print("  如果电脑上还没有：请先把手机上的 ime.android.ini 发到电脑（数据线 / QQ / 微信 / 网盘均可）。")
+        print(r"  路径通常在：手机存储\Android\data\cc.flypy.input\files\ime\小鹤音形\ime.android.ini")
+        print("  也可以输入 ime.android.ini 所在的整个目录。")
+        while not ini_path:
+            s = _ask("  请输入 ime.android.ini 的路径或所在目录（输入 - 跳过）")
+            s = s.strip().strip('"').strip("'")
+            if not s or s.lower() in ("-", "skip", "跳过"):
+                print("  ⚠ 没有 ini 就无法知道你已占用的词库槽位：pc词库会按原版默认空位")
+                print("    （assist_3_mb-file5 / assoc_mb-file11）写入，可能覆盖你自定义过的槽位。")
+                print("    （全新安装、没改过词库槽位的话，这两个默认空位是安全的）")
+                if _ask_yes("  仍要按默认槽位继续吗", False):
+                    break
+                continue
+            p = os.path.abspath(s)
+            if os.path.isdir(p):
+                p = os.path.join(p, "ime.android.ini")
+            if os.path.isfile(p):
+                ini_path = p
+            else:
+                print("  找不到 ime.android.ini：", s)
 
-    ini_path = os.path.join(phone_dir, "ime.android.ini")
+    # 如果 ini 在本地同步目录里，就记下 phone_dir；否则只记 ini 路径（--remote 模式不需要本地目录）
+    if ini_path:
+        d = os.path.dirname(os.path.abspath(ini_path))
+        if (phone_detected and os.path.normcase(d) == os.path.normcase(os.path.abspath(phone_detected))) or os.path.basename(d) == "小鹤音形":
+            phone_dir = d
     sections = {}
-    if os.path.isfile(ini_path):
+    if ini_path and os.path.isfile(ini_path):
         try:
             sections = fs.read_ini_sections(ini_path)
         except OSError:
@@ -120,6 +195,9 @@ def main():
     # ---------- 3. WebDAV 设置 ----------
     print()
     print("[3/4] WebDAV 同步配置")
+    if not sections:
+        print("  没有读到 ime.android.ini（正常：还没配置过同步时可能没有）。下面直接输入 WebDAV 信息，")
+        print("  坚果云或其他 WebDAV 服务都可以；填完会写进 flypy_sync.conf。")
     found = {k: webdav.get(k, "") for k in ("server", "basedir", "username", "password")}
     use_existing = False
     if found["server"] and found["username"] and found["password"]:
@@ -174,9 +252,14 @@ def main():
     print("[4/4] 写入配置")
     conf_path = os.path.join(HERE, "flypy_sync.conf")
     conf = [
-        "# 由 一键配置.py 生成；含 WebDAV 密码，请不要分享/提交到 git",
+        "# 由 flypy_setup.py 生成；含 WebDAV 密码，请不要分享/提交到 git",
         "FLYPY_PC_ROOT=%s" % pc_root,
-        "FLYPY_PHONE_DIR=%s" % phone_dir,
+    ]
+    if phone_dir:
+        conf.append("FLYPY_PHONE_DIR=%s" % phone_dir)
+    if ini_path:
+        conf.append("FLYPY_WEBDAV_INI=%s" % ini_path)
+    conf += [
         "FLYPY_WEBDAV_SERVER=%s" % server,
         "FLYPY_WEBDAV_USER=%s" % username,
         "FLYPY_WEBDAV_PASSWORD=%s" % password,
@@ -186,17 +269,41 @@ def main():
         f.write("\n".join(conf) + "\n")
     print("  已写入：", conf_path)
 
+    # 读取现有黑白名单（没有 ini 时按原版默认），在其基础上只追加脚本需要的文件；
+    # 原有条目原样保留，黑名单不主动修改。
+    def _orig_filter(key):
+        v = webdav.get(key)
+        return DEFAULT_WEBDAV_FILTERS[key] if v is None else v
+
+    up_block_orig = _orig_filter("upblockfilter")
+    down_block_orig = _orig_filter("downblockfilter")
+    up_white = _merge_filter(_orig_filter("upwhitefilter"),
+                             [user_file, auto_file, "ime.android.ini"])
+    down_white = _merge_filter(_orig_filter("downwhitefilter"), ["pc词库.txt"])
+    print("  上传白名单（保留原设置并追加所需文件）：", up_white)
+    print("  下载白名单（保留原设置并追加所需文件）：", down_white)
+
+    blocked = []
+    for name in (user_file, auto_file, "ime.android.ini"):
+        pat = _filter_matches(up_block_orig, name)
+        if pat:
+            blocked.append(("upblockfilter", pat, name))
+    pat = _filter_matches(down_block_orig, "pc词库.txt")
+    if pat:
+        blocked.append(("downblockfilter", pat, "pc词库.txt"))
+    if blocked:
+        print("  ⚠ 现有黑名单会挡住脚本需要的文件（不会自动改你的设置，请手动调整）：")
+        for key, pat, name in blocked:
+            print("     %s 里的 %s 挡住了 %s" % (key, pat, name))
+
     # 手机端一键配置：一行 $cmd(set(...)) + 直通码 olpv
     pairs = [
         ("webdav-basedir", basedir),
         ("webdav-server", server),
         ("webdav-username", username),
         ("webdav-password", password),
-        ("webdav-upblockfilter", "binary-mbs|skins|.merge|.bak|.bin|files"),
-        ("webdav-upwhitefilter",
-         "*词库.txt|英文补全.txt|jp_sela.dict.txt|sys-reset.txt|ime.android.ini|sys-autoword.txt"),
-        ("webdav-downblockfilter", "-win.txt|ime.android.ini"),
-        ("webdav-downwhitefilter", "*.*"),
+        ("webdav-upwhitefilter", up_white),
+        ("webdav-downwhitefilter", down_white),
         ("webdav-auto", "1"),
         ("webdav-delay", str(delay)),
         ("assist_3_mb-%s" % assist_slot, "pc词库.txt"),
@@ -250,6 +357,10 @@ def main():
     print("  2. 保存后，在手机输入法里打 oiz（重载词库）")
     print("  3. 再打 olpv，选择「同步配置」执行")
     print("  4. 手机端打 otbu 立刻同步一次（或等自动同步），然后电脑上双击 同步.bat 测试")
+    if not ini_path:
+        print()
+        print("  ⚠ 本次没有读取 ime.android.ini，pc词库按原版默认空位挂载（assist_3_mb-file5 / assoc_mb-file11）。")
+        print("    如果你在手机上自定义过这些槽位，请把 ime.android.ini 发到电脑后重新运行本向导。")
     print()
     input("按回车退出...")
 
