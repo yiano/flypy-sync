@@ -28,9 +28,9 @@
 
 - 自动找清风输入法
 - 提供上面的 `ime.android.ini`（本地同步目录已有会自动检测到）
-- 填 **WebDAV 地址、账号和「应用密码」**（坚果云为例：在坚果云网页「设置 → 安全选项 → 第三方应用管理 → 添加应用密码」；不是登录密码；服务器地址默认 `https://dav.jianguoyun.com/dav/`，根目录默认 `ccflypy`；用其他 WebDAV 服务就填对应的地址和目录）
-- 自动同步间隔（小时）：默认 **24**，直接回车即可
-- 计划任务问是否创建：回车就是「创建，每天 09:30 自动同步」
+- 填 **WebDAV 地址、账号和「应用密码」**（坚果云为例：在坚果云网页「设置 → 安全选项 → 第三方应用管理 → 添加应用密码」；不是登录密码；服务器地址默认 `https://dav.jianguoyun.com/dav/`，根目录默认 `ccflypy`；用其他 WebDAV 服务就填对应的地址和目录），向导会现场测试连通性
+- 手机端自动同步间隔（小时）：默认 **24**，直接回车即可
+- 计划任务问是否创建：回车创建，可自定义每天运行时间（默认 **09:30**；检测到 `pythonw.exe` 时会自动采用无黑框静默运行）
 
 它会：
 
@@ -54,7 +54,9 @@
 1. **`oiz`** —— 重载词库
 2. **`olpv`** —— 选择「同步配置」执行
 
-然后手机打 **`otbu`** 立刻同步一次（或等自动同步），电脑上双击 `同步.bat` 验证一下。之后每天 09:30 电脑会自动同步。
+然后手机打 **`otbu`** 立刻同步一次（或等自动同步），电脑上双击 `同步.bat` 验证一下。之后每天会在设定时间自动同步。
+
+> 说明：`$cmd(...)` 那行执行后，配置已经写入 `ime.android.ini`，这行留着或删掉都可以。`手机端一键配置.txt`、`flypy_sync.conf`、`ime.android.ini` 都含明文 WebDAV 密码（本来就在 ini 里），不要发给别人或提交到 git。
 
 做完这三步就配好了。如果哪一步不顺利，看下面的详细说明或反馈。
 
@@ -65,8 +67,8 @@
 1. **别把 `ime.android.ini`、词库 `*.txt`、`flypy_sync.conf`、`手机端一键配置.txt`、`_backup/`、`_cloud/`、`_logs/` 提交到 git**：含账号凭据或私人词库；`.gitignore` 已排除。
 2. **pc端不要打 `odr`**（清风内置直通命令）：会导入示例文件并 `--replace` 覆盖用户词库。本脚本不依赖它。
 3. **pc端清风加词面板的自动编码可能出错，需要注意（不是此脚本的问题）**：词里有「出简让全」的字时可能退回全拼码（如「柯南」变成 `kena` 而不是 `kenj`）。需要在面板里 `Ctrl+Enter` 手动改码，或临时开「初学词库」。
-4. 用户词库里的 `--` 注释、`$cmd(...)` 直通配置、`[...]` 模板行会被同步脚本**跳过，不会进 PC 词库**；脚本也从不会改写你的手机用户词库。但**任何 `词条<TAB>编码` 的行**（包括快捷短语、邮箱、手机号）都会被当成词条同步到 PC 用户词库。
-5. `pc词库.txt` 的 `#删`/`#固` 标记依赖手机辅助词库支持，当前版本实测可用。
+4. 用户词库里的 `--` 注释、`$` 开头的指令/动态宏（如 `$cmd(...)`、`$ddcmd(...)`、`$date`）、`[...]` 模板行以及 `#\` 替换快符行会被同步脚本**跳过，不会进 PC 词库**；脚本也从不会改写你的手机用户词库。但**任何普通的 `词条<TAB>编码` 行**（包括快捷短语、邮箱、手机号）都会被当成词条同步到 PC 用户词库。
+5. `pc词库.txt` 的 `#删`/`#固` 标记依赖手机辅助词库支持，当前版本实测可用。PC 端已有词条的权重（`weight`）以及已有置顶词条的位置（`position`）与 `cand_id` 会在 `pull` 时原样保留；若两端无变更，脚本会自动跳过写盘、备份、热生效与上传。
 6. 限 Windows（`同步.bat` 和热生效调用 `wind_input.exe`）。
 7. 只适用于「清风输入法便携版（小鹤音形方案）+ 小鹤音形安卓版」；其他输入法/方案不适用。
 
@@ -115,6 +117,8 @@ PC 只读手机端用户词库、只写 `pc词库.txt`；手机只写用户词�
 | `FLYPY_CLOUD_SUBDIR` | 云端词库子目录名，默认 `小鹤音形` |
 | `FLYPY_PHONE_FILES` | 要同步的手机端词库完整清单（逗号分隔）；设了就覆盖自动读取与追加 |
 | `FLYPY_PHONE_EXTRA_FILES` | 在自动清单基础上追加的词库文件名（逗号分隔） |
+| `FLYPY_BACKUP_KEEP` | `_backup/` 自动保留的备份份数，默认 `30`（`0` 表示不自动清理） |
+| `FLYPY_PIN_POS` | 手机端新增 `#固` 写入 PC `shadow.dict.yaml` 的默认位置，默认 `0`（页内下标，0=首选；PC 已有置顶会保留原位置） |
 
 `flypy_sync.conf` 就是一个 `FLYPY_*` 的 KEY=VALUE 文本，例如：
 
@@ -146,15 +150,15 @@ FLYPY_WEBDAV_BASEDIR=ccflypy
 
 除了默认两个文件，可以把其他词库（例如 `小鹤专用词库.txt`）加进来，三种方式优先级从高到低：
 
-1. **脚本顶部变量**（改 [flypy_sync.py](flypy_sync.py)）：
+1. **环境变量 / `flypy_sync.conf`** `FLYPY_PHONE_FILES=手动词库.txt,自动词库.txt`
+2. **脚本顶部变量**（改 [flypy_sync.py](flypy_sync.py)）：
 
    ```python
    PHONE_SYNC_FILES = ["手动词库.txt", "自动词库.txt", "小鹤专用词库.txt"]
    ```
 
-   留空 `[]` 表示自动读取 ini 里的 `sysuserpath` / `sysautowordpath`。设了显式清单后 `--extra-file` / `--no-auto` 不再参与追加/过滤。
+   留空 `[]` 表示自动读取 ini 里的 `sysuserpath` / `sysautowordpath`。只要通过第 1 或第 2 种方式设了显式清单，`--extra-file` / `--no-auto` 不再参与追加/过滤。
 
-2. **环境变量** `FLYPY_PHONE_FILES=手动词库.txt,自动词库.txt`
 3. **追加**：`--extra-file 小鹤专用词库.txt` 或环境变量 `FLYPY_PHONE_EXTRA_FILES=...`
 
 这些文件从同一目录读（本地坚果云镜像目录，或 `--remote` 的云端缓存）；不存在会显示「文件不存在，跳过」，不报错。**不开自动造词的人**天然兼容。
@@ -179,8 +183,8 @@ FLYPY_WEBDAV_BASEDIR=ccflypy
 
 | 配置 | 脚本需要什么 | 一键配置怎么处理 |
 |---|---|---|
-| `upwhitefilter`（上传白名单） | 手机能上传当前要同步的词库文件（`sysuserpath`、`sysautowordpath`），以及 `ime.android.ini`（方便电脑之后读取配置） | 追加：用户词库文件名、自动词库文件名、`ime.android.ini`；已有规则（如 `*词库.txt`）已覆盖的不会重复加 |
-| `downwhitefilter`（下载白名单） | 手机能下载 `pc词库.txt` | 追加 `pc词库.txt`；已有规则（如 `*.*`）已覆盖时不变 |
+| `upwhitefilter`（上传白名单） | 手机能上传当前要同步的词库文件（`sysuserpath`、`sysautowordpath`），以及 `ime.android.ini`（方便电脑之后读取配置） | 追加：用户词库文件名、自动词库文件名、`ime.android.ini`；已有规则（如 `词库.txt` 或 `*词库.txt`）已覆盖的不会重复加 |
+| `downwhitefilter`（下载白名单） | 手机能下载 `pc词库.txt` | 追加 `pc词库.txt`；已有规则（如 `.` 或 `*.*`）已覆盖时不变 |
 | `downblockfilter`（下载黑名单） | 不要挡住 `pc词库.txt` | **不改**；若挡住了会提示你手动调整 |
 | `upblockfilter`（上传黑名单） | 不要挡住上面要上传的文件 | **不改**；若挡住了会提示你手动调整 |
 
@@ -203,13 +207,21 @@ python flypy_sync.py sync       pull + push
 |---|---|
 | `--remote` | 直连 WebDAV 云端（推荐） |
 | `--ini <路径>` | 指定 `ime.android.ini` |
-| `--dry-run` | 只报告，不落盘 |
+| `--dry-run` | 只报告，不落盘/不上传（`--remote` 时会只读拉取云端到临时目录做真实比对） |
 | `--report <文件>` | 把详细清单写到 UTF-8 文件（Windows 终端非 UTF-8 时中文易乱码） |
-| `--no-backup` | 跳过写前自动备份（默认备份到 `_backup/`） |
+| `--log-dir <目录>` | 把本次运行日志与 `last-report.txt` 写到该目录并自动保留最近 30 份 |
+| `-v` / `--verbose` | `status` 时在终端输出详细差异清单（默认只在 `--report` 中记录明细） |
+| `--no-backup` | 跳过写前自动备份（默认备份到 `_backup/` 并保留最近 30 份） |
 | `--no-auto` | 忽略自动读取的 `sysautowordpath` 文件（自动清单模式有效） |
 | `--extra-file <文件名>` | 追加手机端词库文件，可重复 |
 
-`同步.bat` 默认用 PATH 里的 `python`；可用环境变量 `FLYPY_PY` 或在 bat 里改 `set PY=...`。
+`同步.bat` 默认用 PATH 里的 `python`（支持带空格路径，可用环境变量 `FLYPY_PY` 覆盖），也支持传子命令和参数，例如 `同步.bat status`、`同步.bat --dry-run`、`同步.bat /quiet`。
+
+### 运行单元测试
+
+```cmd
+python -m unittest discover -s tests -v
+```
 
 计划任务命令（向导会自动建，也可手动）：
 

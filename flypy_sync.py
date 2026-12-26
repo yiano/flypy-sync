@@ -1,22 +1,23 @@
 # -*- coding: utf-8 -*-
 """
 小鹤音形 双端词库同步工具（AI 辅助生成）
-  手机端（小鹤音形安卓版, 坚果云同步）
+  手机端（小鹤音形安卓版, WebDAV / 坚果云同步）
       <->  清风便携版 PC 端（小鹤音形_清风便携版）
 
   ⚠ 本脚本由 AI 辅助编写，发布前已人工测试，但请自行审阅与备份。使用风险自负。
 
-  路径可用环境变量覆盖：
-    FLYPY_PC_ROOT      清风便携版的 WindInput 目录（含 userdata/data/flypy）
-    FLYPY_PC_DATA      直接指向 userdata/data/flypy（可代替上一项）
-    FLYPY_PHONE_DIR    手机端词库的本地目录（坚果云同步的「小鹤音形」目录）
-    FLYPY_WEBDAV_INI   手机端 ime.android.ini 路径（--remote 时读其中的 [webdav] 段）
-    FLYPY_CLOUD_SUBDIR 云端词库子目录名，默认「小鹤音形」
+  路径与选项可用环境变量或同目录 flypy_sync.conf（KEY=VALUE）覆盖：
+    FLYPY_PC_ROOT           清风便携版的 WindInput 目录（含 userdata/data/flypy）
+    FLYPY_PC_DATA           直接指向 userdata/data/flypy（可代替上一项）
+    FLYPY_PHONE_DIR         手机端词库的本地目录（坚果云同步的「小鹤音形」目录）
+    FLYPY_WEBDAV_INI        手机端 ime.android.ini 路径（读 [ime] 与 [webdav] 段）
+    FLYPY_CLOUD_SUBDIR      云端词库子目录名，默认「小鹤音形」
     FLYPY_PHONE_EXTRA_FILES 额外同步的手机端词库文件名，逗号分隔
-    FLYPY_PHONE_FILES  要同步的手机端词库文件完整清单，逗号分隔（覆盖自动读取与追加）
+    FLYPY_PHONE_FILES       要同步的手机端词库文件完整清单，逗号分隔（覆盖自动读取与追加）
+    FLYPY_BACKUP_KEEP       备份保留份数，默认 30（0 表示不自动清理）
+    FLYPY_PIN_POS           手机端新增 #固 写入 PC shadow.dict.yaml 的默认位置，默认 0（页内下标，0=首选）
     FLYPY_WEBDAV_SERVER / FLYPY_WEBDAV_USER / FLYPY_WEBDAV_PASSWORD / FLYPY_WEBDAV_BASEDIR
-                        WebDAV 配置（优先于 ime.android.ini）
-  脚本同目录的 flypy_sync.conf 可写上述 FLYPY_* 键（KEY=VALUE），一键配置会生成它。
+                            WebDAV 配置（优先于 ime.android.ini）
 
 双向路线（两条独立的单向通道，互不打架）：
 
@@ -27,7 +28,7 @@
                ==> WindInput\\userdata\\data\\flypy\\shadow.dict.yaml (删词 / 固顶)
 
   PC -> 手机 : user.dict.yaml / shadow.dict.yaml
-               ==> 坚果云目录\\pc词库.txt   (手机端作为辅助词库 file7 加载)
+               ==> 坚果云目录\\pc词库.txt   (手机端作为辅助词库加载)
 
   因为 PC 只读手机端用户词库、只写 pc词库.txt，手机端只写用户词库、
   只读 pc词库.txt，两边各写各的文件，不会互相覆盖。
@@ -38,500 +39,64 @@
   python flypy_sync.py push       PC  -> 手机
   python flypy_sync.py sync       pull + push 一次做完
   附加参数：
-    --dry-run          只报告，不落盘
-    --no-backup        跳过备份（默认会备份到 _backup 目录）
+    --remote           走 WebDAV 直连云端（推荐）
+    --ini 文件         指定 ime.android.ini 路径
+    --dry-run          只报告，不落盘/不上传（--remote 时会只读拉取云端做真实比对）
+    --no-backup        跳过备份（默认会备份到 _backup 目录，自动保留最近 30 份）
     --no-auto          不读手机端自动词库
-    --report 文件      把详细清单写到 UTF-8 文件（终端是 GBK，中文容易乱码）
+    --extra-file 文件  追加要同步的手机端词库文件名，可重复
+    --report 文件      把详细清单写到 UTF-8 文件
+    --log-dir 目录     把本次运行日志写到该目录并自动清理旧日志（适合静默计划任务）
+    -v / --verbose     在终端输出详细差异清单（status 时生效）
 """
 
+from dataclasses import dataclass, field
 import argparse
+import base64
 import datetime
+import glob
 import os
 import shutil
+import subprocess
 import sys
-import glob
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from typing import Dict, List, Optional, Tuple
 
-# 脚本同目录的 flypy_sync.conf（可选，KEY=VALUE）作为环境变量的默认值；
-# 一键配置会写这个文件，这样普通用户不必手动设环境变量。
-CONFIG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "flypy_sync.conf")
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+CONFIG_FILE = os.path.join(SCRIPT_DIR, "flypy_sync.conf")
+BACKUP_ROOT = os.path.join(SCRIPT_DIR, "_backup")
+CLOUD_CACHE = os.path.join(SCRIPT_DIR, "_cloud")
 
-
-def load_local_config(path=CONFIG_FILE):
-    if not os.path.isfile(path):
-        return {}
-    cfg = {}
-    try:
-        with open(path, "rb") as f:
-            raw = f.read().decode("utf-8-sig", errors="replace")
-        for ln in raw.splitlines():
-            s = ln.strip()
-            if not s or s.startswith("#") or s.startswith(";") or "=" not in s:
-                continue
-            k, v = s.split("=", 1)
-            k, v = k.strip(), v.strip().strip('"').strip("'")
-            if k.startswith("FLYPY_") and v:
-                cfg[k] = v
-    except OSError:
-        return {}
-    for k, v in cfg.items():
-        os.environ.setdefault(k, v)
-    return cfg
-
-
-load_local_config()
-
-# ---------------------------------------------------------------- 路径配置
-
-def _has_flypy_data(windinput):
-    return os.path.isdir(os.path.join(windinput, "userdata", "data", "flypy"))
-
-
-def _find_windinput(base):
-    """在 base 下找 WindInput：直接子目录，或「小鹤音形_清风便携版*」下的 WindInput。"""
-    cand = os.path.join(base, "WindInput")
-    if _has_flypy_data(cand):
-        return cand
-    try:
-        names = os.listdir(base)
-    except OSError:
-        names = []
-
-    def _rank(name):
-        suffix = name[len("小鹤音形_清风便携版"):]
-        try:
-            mtime = os.path.getmtime(os.path.join(base, name))
-        except OSError:
-            mtime = 0
-        return (1 if suffix else 0, -mtime)  # 不带版本号的优先，其次按时间新者优先
-
-    for name in sorted((n for n in names if n.startswith("小鹤音形_清风便携版")), key=_rank):
-        cand = os.path.join(base, name, "WindInput")
-        if _has_flypy_data(cand):
-            return cand
-    return None
-
-
-def _detect_pc_root():
-    """找清风便携版的 WindInput 目录：环境变量优先，其次从脚本所在目录向上找。"""
-    env = os.environ.get("FLYPY_PC_ROOT")
-    if env:
-        return env
-    here = os.path.dirname(os.path.abspath(__file__))
-    base = here
-    for _ in range(4):
-        r = _find_windinput(base)
-        if r:
-            return r
-        parent = os.path.dirname(base)
-        if parent == base:
-            break
-        base = parent
-    return ""
-
-
-def _detect_phone_dir():
-    """找手机端词库目录：环境变量优先，其次按坚果云默认同步位置探测。"""
-    env = os.environ.get("FLYPY_PHONE_DIR")
-    if env:
-        return env
-    home = os.path.expanduser("~")
-    for pat in (os.path.join(home, "Nutstore", "*", "ccflypy", "小鹤音形"),
-                os.path.join(home, "Nutstore", "*", "*", "*", "小鹤音形"),
-                os.path.join(home, "Nutstore", "*", "小鹤音形")):
-        for p in sorted(glob.glob(pat)):
-            if os.path.isdir(p) and os.path.exists(os.path.join(p, "ime.android.ini")):
-                return p
-    # 也可以把手机词库目录放在脚本旁边
-    here = os.path.dirname(os.path.abspath(__file__))
-    cand = os.path.join(here, "小鹤音形")
-    if os.path.isdir(cand):
-        return cand
-    return ""
-
-
-PC_ROOT = _detect_pc_root()
-PC_DATA = os.environ.get("FLYPY_PC_DATA") or (
-    os.path.join(PC_ROOT, "userdata", "data", "flypy") if PC_ROOT else "")
-PC_USER = os.path.join(PC_DATA, "user.dict.yaml") if PC_DATA else ""
-PC_SHADOW = os.path.join(PC_DATA, "shadow.dict.yaml") if PC_DATA else ""
-
-PHONE_DIR = _detect_phone_dir()
-# 手机端两个词库文件的名字默认取小鹤音形安卓版的出厂名；
-# 实际运行时优先从 ime.android.ini 的 sysuserpath / sysautowordpath 读取（见 main）。
-PHONE_USER_NAME = "2.3.用户词库.txt"
-PHONE_AUTO_NAME = "sys-autoword.txt"
-PHONE_MANUAL = os.path.join(PHONE_DIR, PHONE_USER_NAME) if PHONE_DIR else ""
-PHONE_AUTO = os.path.join(PHONE_DIR, PHONE_AUTO_NAME) if PHONE_DIR else ""
-PHONE_PC = os.path.join(PHONE_DIR, "pc词库.txt") if PHONE_DIR else ""
-# 额外要同步的手机端词库文件名（--extra-file 或 FLYPY_PHONE_EXTRA_FILES，逗号分隔）
-PHONE_EXTRA_FILES = []
+DEFAULT_PHONE_USER_NAME = "2.3.用户词库.txt"
+DEFAULT_PHONE_AUTO_NAME = "sys-autoword.txt"
+PC_DICT_FILENAME = "pc词库.txt"
+DEFAULT_BACKUP_KEEP = 30
+DEFAULT_PIN_POS = 0
 
 # ============================================================
 # 用户可改：手动指定要同步的手机端词库文件清单（按顺序，文件名）
 #   留空 [] 时自动：使用 ime.android.ini 的 sysuserpath / sysautowordpath
-# 也可以不改这里，改设环境变量 FLYPY_PHONE_FILES（逗号分隔）；
-# 环境变量优先于本变量。设了显式清单后，--extra-file / --no-auto 不再追加/过滤。
+# 也可以不改这里，改设环境变量/配置 FLYPY_PHONE_FILES（逗号分隔）；
+# 环境变量/配置优先于本变量。设了显式清单后，--extra-file / --no-auto 不再追加/过滤。
 # 例：PHONE_SYNC_FILES = ["手动词库.txt", "自动词库.txt", "小鹤专用词库.txt"]
 # ============================================================
-PHONE_SYNC_FILES = []
-
-# 最终生效的手机端词库文件清单（main 里根据上面的配置/ini填充）
-PHONE_FILES = []
-
-# 实际"读"手机端词库的目录。默认就是本地坚果云同步目录；
-# 用 --remote 时会被换成刚下载的缓存目录，保证读到的是云端最新版本。
-PHONE_SRC_DIR = PHONE_DIR
-
-BACKUP_ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_backup")
+PHONE_SYNC_FILES: List[str] = []
 
 ADD, DEL, PIN = "add", "del", "pin"
+ACTION_RANK = {ADD: 0, PIN: 1, DEL: 2}
 
-# PC 端 shadow.dict.yaml 里的动作字面量：程序自己序列化用的是 delete / pin
+# PC 端 shadow.dict.yaml 里的动作字面量：程序序列化用的是 delete / pin
 # （手机端标记仍是 #删 / #固，内部统一用 del / pin）
 PC_DEL = "delete"
-PC_ACTIONS = {DEL: PC_DEL, "delete": DEL, "del": DEL}
-
-# ---------------------------------------------------------------- 小工具
-
-
-def log(msg, out=None):
-    print(msg)
-    if out is not None:
-        out.append(msg)
-
-
-def stamp():
-    return datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
-
-
-def read_text(path):
-    with open(path, "rb") as f:
-        raw = f.read()
-    for enc in ("utf-8-sig", "utf-8", "gb18030"):
-        try:
-            return raw.decode(enc), raw.startswith(b"\xef\xbb\xbf")
-        except UnicodeDecodeError:
-            continue
-    raise SystemExit("无法识别编码: %s" % path)
-
-
-def backup(path):
-    if not os.path.exists(path):
-        return None
-    dest_dir = os.path.join(BACKUP_ROOT, stamp())
-    os.makedirs(dest_dir, exist_ok=True)
-    dest = os.path.join(dest_dir, os.path.basename(path))
-    shutil.copy2(path, dest)
-    return dest
-
-
-def esc(s):
-    return s.replace("\\", "\\\\").replace("\t", "\\t").replace("\n", "\\n")
-
-
-def unesc(s):
-    if "\\" not in s:
-        return s
-    out, i = [], 0
-    while i < len(s):
-        c = s[i]
-        if c == "\\" and i + 1 < len(s):
-            n = s[i + 1]
-            if n == "t":
-                out.append("\t")
-            elif n == "n":
-                out.append("\n")
-            elif n == "\\":
-                out.append("\\")
-            else:
-                out.append(c + n)
-            i += 2
-            continue
-        out.append(c)
-        i += 1
-    return "".join(out)
-
-
-# ---------------------------------------------------------------- WebDAV 直连
-#
-# 手机端本来就用 WebDAV 同步（坚果云）。PC 侧直接用同一个账号连云端，
-# 好处是：不依赖坚果云客户端是否开着，读到的永远是服务端最新版本，
-# 写入成功与否有 HTTP 状态码作准，不用"等 10 秒再看看"。
-
-import base64
-import urllib.error
-import urllib.parse
-import urllib.request
-
-WEBDAV_INI = os.environ.get("FLYPY_WEBDAV_INI") or (
-    os.path.join(PHONE_DIR, "ime.android.ini") if PHONE_DIR else "")
-CLOUD_SUBDIR = os.environ.get("FLYPY_CLOUD_SUBDIR", "小鹤音形")
-CLOUD_CACHE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_cloud")
-
-
-def read_ini_sections(path):
-    """读一个 ini 文件，返回 {段名: {键: 值}}（# 和 -- 开头的行忽略）"""
-    with open(path, "rb") as f:
-        raw = f.read().decode("utf-8-sig", errors="replace")
-    sections, cur = {}, None
-    for ln in raw.splitlines():
-        s = ln.strip()
-        if s.startswith("[") and s.endswith("]"):
-            cur = s[1:-1].strip()
-            sections.setdefault(cur, {})
-            continue
-        if not s or s.startswith("#") or s.startswith("--") or "=" not in s:
-            continue
-        if cur is not None:
-            k, v = s.split("=", 1)
-            sections[cur][k.strip()] = v.strip()
-    return sections
-
-
-def load_phone_filenames(ini_path=None):
-    """从 ime.android.ini 的 [ime] 段读手机端两个词库文件名。
-
-    sysuserpath     规则加删词的目标文件（出厂默认 2.3.用户词库.txt）
-    sysautowordpath 自动造词文件（出厂默认 sys-autoword.txt）
-    """
-    path = ini_path or WEBDAV_INI
-    if not path or not os.path.exists(path):
-        return PHONE_USER_NAME, PHONE_AUTO_NAME
-    try:
-        ime = read_ini_sections(path).get("ime", {})
-    except OSError:
-        return PHONE_USER_NAME, PHONE_AUTO_NAME
-    return (ime.get("sysuserpath") or PHONE_USER_NAME,
-            ime.get("sysautowordpath") or PHONE_AUTO_NAME)
-
-
-def apply_phone_filenames(user_name=None, auto_name=None):
-    global PHONE_USER_NAME, PHONE_AUTO_NAME, PHONE_MANUAL, PHONE_AUTO
-    if user_name:
-        PHONE_USER_NAME = user_name
-    if auto_name:
-        PHONE_AUTO_NAME = auto_name
-    if PHONE_DIR:
-        PHONE_MANUAL = os.path.join(PHONE_DIR, PHONE_USER_NAME)
-        PHONE_AUTO = os.path.join(PHONE_DIR, PHONE_AUTO_NAME)
-
-
-def _phone_file_list():
-    """返回最终要同步的手机端词库文件名清单（去重、保序）。"""
-    if PHONE_FILES:
-        names = list(PHONE_FILES)
-    else:
-        names = [PHONE_USER_NAME, PHONE_AUTO_NAME] + list(PHONE_EXTRA_FILES)
-    out = []
-    for n in names:
-        n = str(n).strip()
-        if n and n not in out:
-            out.append(n)
-    return out
-
-
-def load_webdav(ini_path=None):
-    """读 WebDAV 配置：ime.android.ini 的 [webdav] 段 + FLYPY_WEBDAV_* 环境变量/配置覆盖。
-
-    环境变量（可由 flypy_sync.conf 提供）：
-      FLYPY_WEBDAV_SERVER / FLYPY_WEBDAV_USER / FLYPY_WEBDAV_PASSWORD / FLYPY_WEBDAV_BASEDIR
-    没有 ini 也可以用；有环境变量时以它为准。
-    """
-    cfg = {}
-    path = ini_path or WEBDAV_INI
-    if path and os.path.exists(path):
-        cfg = dict(read_ini_sections(path).get("webdav", {}))
-    env_map = {
-        "server": "FLYPY_WEBDAV_SERVER",
-        "username": "FLYPY_WEBDAV_USER",
-        "password": "FLYPY_WEBDAV_PASSWORD",
-        "basedir": "FLYPY_WEBDAV_BASEDIR",
-    }
-    for key, env in env_map.items():
-        if os.environ.get(env):
-            cfg[key] = os.environ[env]
-    for need in ("server", "username", "password"):
-        if not cfg.get(need):
-            raise SystemExit("WebDAV 配置缺少 %s（ime.android.ini 或 FLYPY_WEBDAV_* 环境变量）" % need)
-    return cfg
-
-
-class Cloud:
-    def __init__(self, cfg):
-        self.base = (cfg["server"].rstrip("/") + "/"
-                     + cfg.get("basedir", "").strip("/") + "/"
-                     + urllib.parse.quote(CLOUD_SUBDIR) + "/")
-        tok = "%s:%s" % (cfg["username"], cfg["password"])
-        self.auth = "Basic " + base64.b64encode(tok.encode("utf-8")).decode("ascii")
-
-    def _req(self, rel, method="GET", data=None, headers=None, timeout=45):
-        url = self.base + urllib.parse.quote(rel)
-        h = {"Authorization": self.auth}
-        if headers:
-            h.update(headers)
-        req = urllib.request.Request(url, data=data, method=method, headers=h)
-        return urllib.request.urlopen(req, timeout=timeout)
-
-    def get(self, rel):
-        try:
-            with self._req(rel) as r:
-                return r.read()
-        except urllib.error.HTTPError as e:
-            if e.code == 404:
-                return None
-            raise
-
-    def put(self, rel, payload):
-        with self._req(rel, "PUT", payload,
-                       {"Content-Type": "application/octet-stream"}) as r:
-            return r.status
-
-    def listdir(self):
-        body = (b'<?xml version="1.0"?><d:propfind xmlns:d="DAV:"><d:prop>'
-                b'<d:resourcetype/><d:getcontentlength/></d:prop></d:propfind>')
-        with self._req("", "PROPFIND", body,
-                       {"Depth": "1", "Content-Type": "application/xml"}) as r:
-            xml = r.read().decode("utf-8", errors="replace")
-        import re as _re
-        names = [_re.sub(r"^.*/", "", urllib.parse.unquote(m))
-                 for m in _re.findall(r"<[Dd]:href>(.*?)</[Dd]:href>", xml)]
-        return [n for n in names if n]
-
-
-def cloud_pull_files(cfg, out, dry_run=False):
-    """把手机端两个词库下载到本地缓存目录，返回目录路径"""
-    cloud = Cloud(cfg)
-    names = _phone_file_list()
-    if dry_run:
-        log("  [云端] (dry-run) 将从 %s 拉取 %s" % (cloud.base, " / ".join(names)), out)
-        return CLOUD_CACHE
-    os.makedirs(CLOUD_CACHE, exist_ok=True)
-    got = 0
-    missing_hint = False
-    for name in names:
-        data = cloud.get(name)
-        if data is None:
-            log("  [云端] 云端没有 %s，跳过" % name, out)
-            if not missing_hint:
-                log("        如果手机端有该文件却没传上来：请检查手机端 ime.android.ini [webdav] 的", out)
-                log("        upwhitefilter（上传白名单）是否放行它，例如写成 *词库.txt 或列出文件名", out)
-                missing_hint = True
-            continue
-        dest = os.path.join(CLOUD_CACHE, name)
-        with open(dest, "wb") as f:
-            f.write(data)
-        old = os.path.join(PHONE_DIR, name) if PHONE_DIR else ""
-        tag = ""
-        if os.path.exists(old):
-            with open(old, "rb") as f:
-                tag = "  (与本地坚果云镜像%s)" % (
-                    "一致" if f.read() == data else "不同，以云端为准")
-        log("  [云端] 已下载 %s  %d 字节%s" % (name, len(data), tag), out)
-        got += 1
-    if not got:
-        raise SystemExit("云端取不到词库，检查网络或 WebDAV 配置")
-    return CLOUD_CACHE
-
-
-def cloud_push_file(cfg, path, out, dry_run=False):
-    """把 pc词库.txt 直接传到云端"""
-    cloud = Cloud(cfg)
-    if dry_run:
-        size = os.path.getsize(path) if os.path.exists(path) else 0
-        log("  [云端] (dry-run) 将上传 pc词库.txt %d 字节到 %s" % (size, cloud.base), out)
-        return True
-    if not os.path.exists(path):
-        raise SystemExit("找不到要上传的文件: %s" % path)
-    with open(path, "rb") as f:
-        payload = f.read()
-    status = cloud.put("pc词库.txt", payload)
-    log("  [云端] 已上传 pc词库.txt  %d 字节  HTTP %s" % (len(payload), status), out)
-    return 200 <= status < 300
-
-
-# ---------------------------------------------------------------- 手机端读写
-#
-# 手机端格式（2.3.用户词库.txt 里有权威说明）：
-#   加词     词条<TAB>编码
-#   加到首选 词条<TAB>编码#固
-#   删词     词条<TAB>编码#删
-#   替换快符 词条<TAB>编码#\
-# 注释行以 -- 开头；配置命令是 $cmd(...)<TAB>编码；还有 [a|b|c]@... 形式的快捷规则。
+PC_ACTIONS = {DEL: PC_DEL, "delete": DEL, "del": DEL, PIN: PIN}
 
 MARK_DEL = "#\u5220"   # #删
 MARK_PIN = "#\u56fa"   # #固
 MARK_FIX = "#\\"       # #\
-
-
-def parse_phone_line(ln):
-    """返回 (word, code, action) 或 None"""
-    line = ln.rstrip("\r\n")
-    if not line.strip():
-        return None
-    stripped = line.lstrip()
-    if stripped.startswith("--") or stripped.startswith("$cmd") or stripped.startswith("["):
-        return None
-    if "\t" not in line:
-        return None
-    left, right = line.split("\t", 1)
-    left, right = left.strip(), right.strip()
-    if not left:
-        return None
-    action = ADD
-    if right.endswith(MARK_DEL):
-        action, right = DEL, right[: -len(MARK_DEL)].strip()
-    elif right.endswith(MARK_PIN):
-        action, right = PIN, right[: -len(MARK_PIN)].strip()
-    elif right.endswith(MARK_FIX):
-        right = right[: -len(MARK_FIX)].strip()
-    if not right:
-        return None
-    return left, right, action
-
-
-def read_phone(path):
-    """返回 (dict[(word, code)] = action, 统计信息)"""
-    entries, dropped = {}, []
-    if not os.path.exists(path):
-        return entries, {"exists": False}
-    text, bom = read_text(path)
-    for ln in text.splitlines():
-        r = parse_phone_line(ln)
-        if r is None:
-            if ln.strip():
-                dropped.append(ln)
-            continue
-        w, c, a = r
-        # 同一 词+码 出现多次时：delete 优先于 pin，pin 优先于 add
-        rank = {ADD: 0, PIN: 1, DEL: 2}
-        if (w, c) not in entries or rank[a] > rank[entries[(w, c)]]:
-            entries[(w, c)] = a
-    return entries, {"exists": True, "bom": bom, "dropped": dropped}
-
-
-def write_phone(path, entries, dry_run=False):
-    """按 词条\\t编码 写回，保留 BOM，LF 行尾，按编码再按词条排序"""
-    lines = []
-    for (w, c), a in sorted(entries.items(), key=lambda kv: (kv[0][1], kv[0][0])):
-        if a == DEL:
-            lines.append("%s\t%s%s" % (w, c, MARK_DEL))
-        elif a == PIN:
-            lines.append("%s\t%s%s" % (w, c, MARK_PIN))
-        else:
-            lines.append("%s\t%s" % (w, c))
-    body = "\n".join(lines) + "\n"
-    if dry_run:
-        return len(lines)
-    with open(path, "wb") as f:
-        f.write(b"\xef\xbb\xbf")
-        f.write(body.encode("utf-8"))
-    return len(lines)
-
-
-# ---------------------------------------------------------------- PC 端读写
-#
-# user.dict.yaml  : 表头 --- 到 ...，正文 编码<TAB>词条<TAB>权重
-# shadow.dict.yaml: 表头 --- 到 ...，正文 编码<TAB>词条<TAB>动作<TAB>位置<TAB>候选号
 
 USER_HEADER_DEFAULT = [
     "# 清风输入法 · 用户词库：造的词、加的词都会在这里。可手动编辑；文件头部（--- 到 ...）请勿修改。",
@@ -556,8 +121,728 @@ SHADOW_HEADER_DEFAULT = [
 ]
 
 
-def split_header(text):
-    """把文件拆成 (表头行列表, 正文行列表)"""
+@dataclass
+class ShadowEntry:
+    action: str                     # DEL or PIN
+    position: Optional[int] = None  # None for DEL; int (0, 1, ...) for PIN
+    cand_id: str = ""
+
+
+@dataclass
+class SyncConfig:
+    pc_root: str = ""
+    pc_data: str = ""
+    pc_user: str = ""
+    pc_shadow: str = ""
+    wind_exe: str = ""
+    phone_dir: str = ""
+    phone_pc: str = ""
+    webdav_ini: str = ""
+    cloud_subdir: str = "小鹤音形"
+    phone_user_name: str = DEFAULT_PHONE_USER_NAME
+    phone_auto_name: str = DEFAULT_PHONE_AUTO_NAME
+    phone_files: List[str] = field(default_factory=list)
+    backup_root: str = BACKUP_ROOT
+    cloud_cache: str = CLOUD_CACHE
+    backup_keep: int = DEFAULT_BACKUP_KEEP
+    default_pin_pos: int = DEFAULT_PIN_POS
+    env: Dict[str, str] = field(default_factory=dict)
+
+
+class WebDAVError(RuntimeError):
+    """带可读中文提示的 WebDAV 操作异常。"""
+
+
+# ---------------------------------------------------------------- 配置加载与路径探测
+
+def _strip_matching_quotes(val: str) -> str:
+    """仅剥离成对的最外层单/双引号，避免误删密码首尾合法引号。"""
+    s = val.strip()
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in ('"', "'"):
+        return s[1:-1]
+    return s
+
+
+def load_local_config(path: str = CONFIG_FILE, apply_env: bool = False) -> Dict[str, str]:
+    """读取 flypy_sync.conf 中的 FLYPY_* 键；默认不污染全局 os.environ。"""
+    if not os.path.isfile(path):
+        return {}
+    cfg: Dict[str, str] = {}
+    try:
+        with open(path, "rb") as f:
+            raw = f.read().decode("utf-8-sig", errors="replace")
+        for ln in raw.splitlines():
+            s = ln.strip()
+            if not s or s.startswith("#") or s.startswith(";") or "=" not in s:
+                continue
+            k, v = s.split("=", 1)
+            k = k.strip()
+            v = _strip_matching_quotes(v)
+            if k.startswith("FLYPY_") and v:
+                cfg[k] = v
+    except OSError:
+        return {}
+    if apply_env:
+        for k, v in cfg.items():
+            os.environ.setdefault(k, v)
+    return cfg
+
+
+def build_env(conf_path: str = CONFIG_FILE, environ: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    """合并配置：环境变量 > flypy_sync.conf。"""
+    merged = load_local_config(conf_path, apply_env=False)
+    src = os.environ if environ is None else environ
+    for k, v in src.items():
+        if k.startswith("FLYPY_") and v != "":
+            merged[k] = v
+    return merged
+
+
+def _has_flypy_data(windinput: str) -> bool:
+    return bool(windinput) and os.path.isdir(os.path.join(windinput, "userdata", "data", "flypy"))
+
+
+def _find_windinput(base: str) -> Optional[str]:
+    """在 base 下找 WindInput：直接子目录，或「小鹤音形_清风便携版*」下的 WindInput。"""
+    cand = os.path.join(base, "WindInput")
+    if _has_flypy_data(cand):
+        return cand
+    try:
+        names = os.listdir(base)
+    except OSError:
+        names = []
+
+    def _rank(name: str) -> Tuple[int, float]:
+        suffix = name[len("小鹤音形_清风便携版"):]
+        try:
+            mtime = os.path.getmtime(os.path.join(base, name))
+        except OSError:
+            mtime = 0.0
+        return (1 if suffix else 0, -mtime)  # 不带版本号的优先，其次按时间新者优先
+
+    for name in sorted((n for n in names if n.startswith("小鹤音形_清风便携版")), key=_rank):
+        cand = os.path.join(base, name, "WindInput")
+        if _has_flypy_data(cand):
+            return cand
+    return None
+
+
+def _derive_pc_root_from_data(pc_data: str) -> str:
+    """当只配置了 FLYPY_PC_DATA 时，向上推导 WindInput 目录以定位 wind_input.exe。"""
+    if not pc_data:
+        return ""
+    cur = os.path.abspath(pc_data)
+    for _ in range(4):
+        if os.path.isfile(os.path.join(cur, "wind_input.exe")) or _has_flypy_data(cur):
+            return cur
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+    return ""
+
+
+def _detect_pc_root(env: Optional[Dict[str, str]] = None, search_start: str = SCRIPT_DIR) -> str:
+    """找清风便携版的 WindInput 目录：配置优先（若有效），其次从脚本所在目录向上找。"""
+    cfg = env if env is not None else build_env()
+    val = cfg.get("FLYPY_PC_ROOT", "")
+    if val:
+        return val
+    pc_data = cfg.get("FLYPY_PC_DATA", "")
+    if pc_data:
+        derived = _derive_pc_root_from_data(pc_data)
+        if derived:
+            return derived
+    base = os.path.abspath(search_start)
+    for _ in range(4):
+        r = _find_windinput(base)
+        if r:
+            return r
+        parent = os.path.dirname(base)
+        if parent == base:
+            break
+        base = parent
+    return ""
+
+
+def _detect_phone_dir(env: Optional[Dict[str, str]] = None, search_start: str = SCRIPT_DIR) -> str:
+    """找手机端词库目录：配置优先，其次按坚果云默认同步位置探测。"""
+    cfg = env if env is not None else build_env()
+    val = cfg.get("FLYPY_PHONE_DIR", "")
+    if val:
+        return val
+    home = os.path.expanduser("~")
+    for pat in (
+        os.path.join(home, "Nutstore", "*", "ccflypy", "小鹤音形"),
+        os.path.join(home, "Nutstore", "*", "*", "*", "小鹤音形"),
+        os.path.join(home, "Nutstore", "*", "小鹤音形"),
+    ):
+        for p in sorted(glob.glob(pat)):
+            if os.path.isdir(p) and os.path.exists(os.path.join(p, "ime.android.ini")):
+                return p
+    cand = os.path.join(os.path.abspath(search_start), "小鹤音形")
+    if os.path.isdir(cand):
+        return cand
+    return ""
+
+
+def _parse_int_env(env: Dict[str, str], key: str, default: int, min_val: int = 0) -> int:
+    raw = env.get(key, "")
+    if not raw:
+        return default
+    try:
+        val = int(raw.strip())
+        return val if val >= min_val else default
+    except ValueError:
+        return default
+
+
+def _split_list(raw: str) -> List[str]:
+    return [s.strip() for s in raw.replace(";", ",").split(",") if s.strip()]
+
+
+def _dedup_preserve(items: List[str]) -> List[str]:
+    out: List[str] = []
+    seen = set()
+    for item in items:
+        s = str(item).strip()
+        if s and s not in seen:
+            seen.add(s)
+            out.append(s)
+    return out
+
+
+# ---------------------------------------------------------------- 小工具与文件读写
+
+def log(msg: str, out: Optional[List[str]] = None) -> None:
+    print(msg)
+    if out is not None:
+        out.append(msg)
+
+
+def stamp() -> str:
+    return datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+
+
+def read_text(path: str) -> Tuple[str, bool]:
+    with open(path, "rb") as f:
+        raw = f.read()
+    for enc in ("utf-8-sig", "utf-8", "gb18030"):
+        try:
+            return raw.decode(enc), raw.startswith(b"\xef\xbb\xbf")
+        except UnicodeDecodeError:
+            continue
+    raise SystemExit("无法识别编码: %s" % path)
+
+
+def write_bytes_atomic(path: str, data: bytes) -> None:
+    """原子写入：先写同目录临时文件，再用 os.replace 替换目标，避免中途中断损毁词库。"""
+    parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".flypy-tmp-", dir=parent)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except OSError:
+                pass
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def write_text_atomic(path: str, text: str, bom: bool = False) -> None:
+    payload = text.encode("utf-8")
+    if bom:
+        payload = b"\xef\xbb\xbf" + payload
+    write_bytes_atomic(path, payload)
+
+
+class BackupManager:
+    """单次运行共用同一个时间戳目录，并在备份后自动清理超出保留份数的旧目录。"""
+
+    def __init__(self, root: str = BACKUP_ROOT, keep: int = DEFAULT_BACKUP_KEEP, run_stamp: Optional[str] = None):
+        self.root = root
+        self.keep = keep
+        self.run_stamp = run_stamp or stamp()
+        self._dir: Optional[str] = None
+
+    def _ensure_dir(self) -> str:
+        if self._dir is None:
+            self._dir = os.path.join(self.root, self.run_stamp)
+            os.makedirs(self._dir, exist_ok=True)
+        return self._dir
+
+    def backup_file(self, path: str, alias: Optional[str] = None) -> Optional[str]:
+        if not path or not os.path.exists(path):
+            return None
+        dest_dir = self._ensure_dir()
+        dest = os.path.join(dest_dir, alias or os.path.basename(path))
+        shutil.copy2(path, dest)
+        return dest
+
+    def backup_bytes(self, name: str, data: Optional[bytes]) -> Optional[str]:
+        if data is None:
+            return None
+        dest_dir = self._ensure_dir()
+        dest = os.path.join(dest_dir, name)
+        write_bytes_atomic(dest, data)
+        return dest
+
+    def prune(self) -> List[str]:
+        """保留最近 keep 份备份目录，返回被删除的目录名列表。"""
+        if self.keep <= 0 or not os.path.isdir(self.root):
+            return []
+        try:
+            dirs = [
+                d for d in os.listdir(self.root)
+                if os.path.isdir(os.path.join(self.root, d))
+            ]
+        except OSError:
+            return []
+        dirs.sort(reverse=True)  # YYYYMMDD-HHMMSS 字典序即时间序
+        removed: List[str] = []
+        for old in dirs[self.keep:]:
+            if old == self.run_stamp:
+                continue
+            target = os.path.join(self.root, old)
+            try:
+                shutil.rmtree(target)
+                removed.append(old)
+            except OSError:
+                pass
+        return removed
+
+
+def esc(s: str) -> str:
+    return s.replace("\\", "\\\\").replace("\t", "\\t").replace("\n", "\\n")
+
+
+def unesc(s: str) -> str:
+    if "\\" not in s:
+        return s
+    out: List[str] = []
+    i = 0
+    while i < len(s):
+        c = s[i]
+        if c == "\\" and i + 1 < len(s):
+            n = s[i + 1]
+            if n == "t":
+                out.append("\t")
+            elif n == "n":
+                out.append("\n")
+            elif n == "\\":
+                out.append("\\")
+            else:
+                out.append(c + n)
+            i += 2
+            continue
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
+# ---------------------------------------------------------------- INI 与配置解析
+
+def read_ini_sections(path: str) -> Dict[str, Dict[str, str]]:
+    """读一个 ini 文件，返回 {段名: {键: 值}}（# 和 -- 开头的行忽略）。"""
+    with open(path, "rb") as f:
+        raw = f.read().decode("utf-8-sig", errors="replace")
+    sections: Dict[str, Dict[str, str]] = {}
+    cur: Optional[str] = None
+    for ln in raw.splitlines():
+        s = ln.strip()
+        if s.startswith("[") and s.endswith("]"):
+            cur = s[1:-1].strip()
+            sections.setdefault(cur, {})
+            continue
+        if not s or s.startswith("#") or s.startswith("--") or "=" not in s:
+            continue
+        if cur is not None:
+            k, v = s.split("=", 1)
+            sections[cur][k.strip()] = v.strip()
+    return sections
+
+
+def load_phone_filenames(ini_path: Optional[str]) -> Tuple[str, str]:
+    """从 ime.android.ini 的 [ime] 段读手机端两个词库文件名。"""
+    if not ini_path or not os.path.exists(ini_path):
+        return DEFAULT_PHONE_USER_NAME, DEFAULT_PHONE_AUTO_NAME
+    try:
+        ime = read_ini_sections(ini_path).get("ime", {})
+    except OSError:
+        return DEFAULT_PHONE_USER_NAME, DEFAULT_PHONE_AUTO_NAME
+    return (
+        ime.get("sysuserpath") or DEFAULT_PHONE_USER_NAME,
+        ime.get("sysautowordpath") or DEFAULT_PHONE_AUTO_NAME,
+    )
+
+
+def load_webdav(ini_path: Optional[str] = None, env: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    """读 WebDAV 配置：ime.android.ini 的 [webdav] 段 + FLYPY_WEBDAV_* 环境变量/配置覆盖。"""
+    cfg: Dict[str, str] = {}
+    if ini_path and os.path.exists(ini_path):
+        cfg = dict(read_ini_sections(ini_path).get("webdav", {}))
+    src = env if env is not None else build_env()
+    env_map = {
+        "server": "FLYPY_WEBDAV_SERVER",
+        "username": "FLYPY_WEBDAV_USER",
+        "password": "FLYPY_WEBDAV_PASSWORD",
+        "basedir": "FLYPY_WEBDAV_BASEDIR",
+    }
+    for key, env_key in env_map.items():
+        if src.get(env_key):
+            cfg[key] = src[env_key]
+    for need in ("server", "username", "password"):
+        if not cfg.get(need):
+            raise SystemExit("WebDAV 配置缺少 %s（ime.android.ini 或 FLYPY_WEBDAV_* 环境变量/conf）" % need)
+    return cfg
+
+
+def resolve_config(
+    args: Optional[argparse.Namespace] = None,
+    conf_path: str = CONFIG_FILE,
+    environ: Optional[Dict[str, str]] = None,
+    search_start: str = SCRIPT_DIR,
+) -> SyncConfig:
+    """统一解析路径、ini 文件名、手机端词库清单与运行参数。"""
+    env = build_env(conf_path, environ)
+    pc_root = _detect_pc_root(env, search_start)
+    pc_data = env.get("FLYPY_PC_DATA") or (
+        os.path.join(pc_root, "userdata", "data", "flypy") if pc_root else ""
+    )
+    if not pc_root and pc_data:
+        pc_root = _derive_pc_root_from_data(pc_data)
+    wind_exe = os.path.join(pc_root, "wind_input.exe") if pc_root else ""
+
+    phone_dir = _detect_phone_dir(env, search_start)
+    cli_ini = getattr(args, "ini", None) if args is not None else None
+    webdav_ini = cli_ini or env.get("FLYPY_WEBDAV_INI") or (
+        os.path.join(phone_dir, "ime.android.ini") if phone_dir else ""
+    )
+    cloud_subdir = env.get("FLYPY_CLOUD_SUBDIR", "小鹤音形")
+
+    # 先从 ime.android.ini 读取真实的 sysuserpath / sysautowordpath，再组装文件清单
+    user_name, auto_name = load_phone_filenames(webdav_ini)
+
+    explicit: List[str] = []
+    if env.get("FLYPY_PHONE_FILES", "").strip():
+        explicit = _split_list(env["FLYPY_PHONE_FILES"])
+    elif PHONE_SYNC_FILES:
+        for item in PHONE_SYNC_FILES:
+            explicit.extend(_split_list(str(item)))
+
+    no_auto = bool(getattr(args, "no_auto", False)) if args is not None else False
+    if explicit:
+        phone_files = _dedup_preserve(explicit)
+    else:
+        extra: List[str] = []
+        if env.get("FLYPY_PHONE_EXTRA_FILES"):
+            extra.extend(_split_list(env["FLYPY_PHONE_EXTRA_FILES"]))
+        if args is not None and getattr(args, "extra_file", None):
+            for part in args.extra_file:
+                extra.extend(_split_list(str(part)))
+        auto_list = [user_name]
+        if not no_auto:
+            auto_list.append(auto_name)
+        auto_list.extend(extra)
+        phone_files = _dedup_preserve(auto_list)
+
+    return SyncConfig(
+        pc_root=pc_root,
+        pc_data=pc_data,
+        pc_user=os.path.join(pc_data, "user.dict.yaml") if pc_data else "",
+        pc_shadow=os.path.join(pc_data, "shadow.dict.yaml") if pc_data else "",
+        wind_exe=wind_exe,
+        phone_dir=phone_dir,
+        phone_pc=os.path.join(phone_dir, PC_DICT_FILENAME) if phone_dir else "",
+        webdav_ini=webdav_ini,
+        cloud_subdir=cloud_subdir,
+        phone_user_name=user_name,
+        phone_auto_name=auto_name,
+        phone_files=phone_files,
+        backup_root=BACKUP_ROOT,
+        cloud_cache=CLOUD_CACHE,
+        backup_keep=_parse_int_env(env, "FLYPY_BACKUP_KEEP", DEFAULT_BACKUP_KEEP, min_val=0),
+        default_pin_pos=_parse_int_env(env, "FLYPY_PIN_POS", DEFAULT_PIN_POS, min_val=0),
+        env=env,
+    )
+
+
+# ---------------------------------------------------------------- WebDAV 直连
+
+RETRYABLE_HTTP_CODES = {429, 500, 502, 503, 504}
+
+
+def build_webdav_base(server: str, basedir: str = "", subdir: str = "小鹤音形") -> str:
+    """安全拼接 WebDAV 目录 URL：过滤空段、对每一段独立做 URL 编码，杜绝双斜杠。"""
+    root = server.rstrip("/")
+    segments: List[str] = []
+    for raw_part in (basedir, subdir):
+        if not raw_part:
+            continue
+        for seg in raw_part.replace("\\", "/").split("/"):
+            seg = seg.strip()
+            if seg:
+                segments.append(urllib.parse.quote(seg, safe=""))
+    if not segments:
+        return root + "/"
+    return root + "/" + "/".join(segments) + "/"
+
+
+def _describe_http_error(code: int, url: str) -> str:
+    hints = {
+        401: "WebDAV 认证失败（HTTP 401）：请检查账号与应用密码（坚果云需用第三方应用密码，不是登录密码）",
+        403: "WebDAV 拒绝访问（HTTP 403）：请检查账号权限或服务端限制",
+        404: "WebDAV 路径不存在（HTTP 404）：请检查 server / basedir / 云端目录名是否正确，或先在手机端执行一次同步",
+        409: "WebDAV 目录冲突/父目录不存在（HTTP 409）：请先在手机端执行一次 WebDAV 同步，或在网盘中创建对应目录",
+        429: "WebDAV 请求过于频繁（HTTP 429）：已触发服务端限流（如坚果云频率限制），请稍后再试",
+    }
+    return hints.get(code, "WebDAV 请求失败（HTTP %d）: %s" % (code, url))
+
+
+class Cloud:
+    def __init__(self, cfg: Dict[str, str], subdir: str = "小鹤音形", retries: int = 3, backoff: float = 1.0):
+        self.base = build_webdav_base(cfg["server"], cfg.get("basedir", ""), subdir)
+        self.retries = max(1, int(retries))
+        self.backoff = max(0.0, float(backoff))
+        tok = "%s:%s" % (cfg["username"], cfg["password"])
+        self.auth = "Basic " + base64.b64encode(tok.encode("utf-8")).decode("ascii")
+
+    def _req(
+        self,
+        rel: str,
+        method: str = "GET",
+        data: Optional[bytes] = None,
+        headers: Optional[Dict[str, str]] = None,
+        timeout: int = 45,
+        allow_404: bool = False,
+    ):
+        url = self.base + (urllib.parse.quote(rel, safe="") if rel else "")
+        h = {"Authorization": self.auth}
+        if headers:
+            h.update(headers)
+
+        last_err: Optional[Exception] = None
+        for attempt in range(self.retries):
+            req = urllib.request.Request(url, data=data, method=method, headers=h)
+            try:
+                return urllib.request.urlopen(req, timeout=timeout)
+            except urllib.error.HTTPError as e:
+                if allow_404 and e.code == 404:
+                    return None
+                last_err = e
+                if e.code in RETRYABLE_HTTP_CODES and attempt + 1 < self.retries:
+                    time.sleep(self.backoff * (2 ** attempt))
+                    continue
+                raise WebDAVError(_describe_http_error(e.code, url)) from e
+            except (urllib.error.URLError, TimeoutError, OSError) as e:
+                last_err = e
+                if attempt + 1 < self.retries:
+                    time.sleep(self.backoff * (2 ** attempt))
+                    continue
+                reason = getattr(e, "reason", e)
+                raise WebDAVError("WebDAV 网络连接失败（%s）：请检查网络或服务器地址 %s" % (reason, self.base)) from e
+        raise WebDAVError("WebDAV 请求失败: %s" % last_err)
+
+    def get(self, rel: str) -> Optional[bytes]:
+        r = self._req(rel, method="GET", allow_404=True)
+        if r is None:
+            return None
+        with r:
+            return r.read()
+
+    def put(self, rel: str, payload: bytes) -> int:
+        with self._req(rel, "PUT", payload, {"Content-Type": "application/octet-stream"}) as r:
+            return r.status
+
+    def check_connection(self, timeout: int = 15) -> Tuple[bool, str]:
+        """测试 WebDAV 连通性与凭据是否有效（供 flypy_setup.py 调用）。"""
+        body = (
+            b'<?xml version="1.0" encoding="utf-8"?>'
+            b'<d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/></d:prop></d:propfind>'
+        )
+        try:
+            with self._req("", "PROPFIND", body, {"Depth": "0", "Content-Type": "application/xml"}, timeout=timeout) as r:
+                return True, "连接成功（HTTP %s）" % r.status
+        except WebDAVError as e:
+            return False, str(e)
+
+
+def cloud_pull_files(
+    cloud: Cloud,
+    cfg: SyncConfig,
+    out: List[str],
+    dry_run: bool = False,
+    target_dir: Optional[str] = None,
+) -> Tuple[str, Optional[bytes]]:
+    """把手机端词库与云端现有 pc词库.txt 下载到目标目录，返回 (目录路径, 云端旧 pc词库字节或 None)。
+
+    dry_run=True 时仍执行只读 GET 到临时目录，保证 diff 结果与真实云端一致，不污染 _cloud 缓存。
+    """
+    dest_dir = target_dir or cfg.cloud_cache
+    os.makedirs(dest_dir, exist_ok=True)
+    names = list(cfg.phone_files)
+    got = 0
+    missing_hint = False
+
+    for name in names:
+        data = cloud.get(name)
+        dest = os.path.join(dest_dir, name)
+        if data is None:
+            # 清理缓存中可能残留的旧文件，避免云端已删除的文件幽灵复活
+            if not dry_run and os.path.exists(dest):
+                try:
+                    os.remove(dest)
+                except OSError:
+                    pass
+            log("  [云端] 云端没有 %s，跳过" % name, out)
+            if not missing_hint:
+                log("        如果手机端有该文件却没传上来：请检查手机端 ime.android.ini [webdav] 的", out)
+                log("        upwhitefilter（上传白名单）是否放行它（例如包含 词库.txt 或列出文件名）", out)
+                missing_hint = True
+            continue
+        write_bytes_atomic(dest, data)
+        old = os.path.join(cfg.phone_dir, name) if cfg.phone_dir else ""
+        tag = ""
+        if old and os.path.exists(old):
+            try:
+                with open(old, "rb") as f:
+                    tag = "  (与本地坚果云镜像%s)" % (
+                        "一致" if f.read() == data else "不同，以云端为准"
+                    )
+            except OSError:
+                pass
+        prefix = "(dry-run 只读拉取) " if dry_run else ""
+        log("  [云端] %s已下载 %s  %d 字节%s" % (prefix, name, len(data), tag), out)
+        got += 1
+
+    # 同步拉取云端现有 pc词库.txt，供 status 展示、push 无变更判断与写前备份使用
+    remote_pc_bytes = cloud.get(PC_DICT_FILENAME)
+    pc_cache_path = os.path.join(dest_dir, PC_DICT_FILENAME)
+    if remote_pc_bytes is not None:
+        write_bytes_atomic(pc_cache_path, remote_pc_bytes)
+    elif not dry_run and os.path.exists(pc_cache_path):
+        try:
+            os.remove(pc_cache_path)
+        except OSError:
+            pass
+
+    if not got:
+        raise SystemExit("云端取不到任何词库文件（%s），请检查手机端上传白名单或 WebDAV 配置" % ", ".join(names))
+    return dest_dir, remote_pc_bytes
+
+
+def cloud_push_file(cloud: Cloud, path: str, out: List[str], dry_run: bool = False) -> bool:
+    """把 pc词库.txt 直接传到云端。"""
+    if dry_run:
+        size = os.path.getsize(path) if path and os.path.exists(path) else 0
+        log("  [云端] (dry-run) 将上传 %s %d 字节到 %s" % (PC_DICT_FILENAME, size, cloud.base), out)
+        return True
+    if not path or not os.path.exists(path):
+        raise SystemExit("找不到要上传的文件: %s" % path)
+    with open(path, "rb") as f:
+        payload = f.read()
+    status = cloud.put(PC_DICT_FILENAME, payload)
+    log("  [云端] 已上传 %s  %d 字节  HTTP %s" % (PC_DICT_FILENAME, len(payload), status), out)
+    return 200 <= status < 300
+
+
+# ---------------------------------------------------------------- 手机端读写
+#
+# 手机端格式（2.3.用户词库.txt）：
+#   加词     词条<TAB>编码
+#   加到首选 词条<TAB>编码#固
+#   删词     词条<TAB>编码#删
+#   替换快符 词条<TAB>编码#\      （安卓端快符替换规则，不向 PC 同步）
+# 注释行以 -- 开头；配置命令/动态宏以 $ 开头（如 $cmd / $ddcmd / $date）；[a|b|c]@... 为快捷模板。
+
+def parse_phone_line(ln: str) -> Optional[Tuple[str, str, str]]:
+    """返回 (word, code, action) 或 None。"""
+    line = ln.rstrip("\r\n")
+    if not line.strip():
+        return None
+    stripped = line.lstrip()
+    if stripped.startswith("--") or stripped.startswith("$") or stripped.startswith("["):
+        return None
+    if "\t" not in line:
+        return None
+    parts = line.split("\t")
+    left = parts[0].strip()
+    right = parts[1].strip()
+    if not left or not right:
+        return None
+    # 词条本身以 $ 开头（如动态宏）也跳过
+    if left.startswith("$"):
+        return None
+    action = ADD
+    if right.endswith(MARK_DEL):
+        action, right = DEL, right[: -len(MARK_DEL)].strip()
+    elif right.endswith(MARK_PIN):
+        action, right = PIN, right[: -len(MARK_PIN)].strip()
+    elif right.endswith(MARK_FIX):
+        # 手机端替换快符规则与 PC 词库语义不同，跳过避免污染 PC 编码
+        return None
+    if not right:
+        return None
+    return left, right, action
+
+
+def read_phone(path: str) -> Tuple[Dict[Tuple[str, str], str], Dict]:
+    """返回 (dict[(word, code)] = action, 统计信息)。"""
+    entries: Dict[Tuple[str, str], str] = {}
+    dropped: List[str] = []
+    if not path or not os.path.exists(path):
+        return entries, {"exists": False}
+    text, bom = read_text(path)
+    for ln in text.splitlines():
+        r = parse_phone_line(ln)
+        if r is None:
+            if ln.strip():
+                dropped.append(ln)
+            continue
+        w, c, a = r
+        # 同一 词+码 出现多次时：delete 优先于 pin，pin 优先于 add
+        if (w, c) not in entries or ACTION_RANK[a] > ACTION_RANK[entries[(w, c)]]:
+            entries[(w, c)] = a
+    return entries, {"exists": True, "bom": bom, "dropped": dropped}
+
+
+def format_phone_bytes(entries: Dict[Tuple[str, str], str]) -> bytes:
+    """把词条字典序列化为 UTF-8 BOM + LF 字节流（按编码、词条排序）。"""
+    lines: List[str] = []
+    for (w, c), a in sorted(entries.items(), key=lambda kv: (kv[0][1], kv[0][0])):
+        if a == DEL:
+            lines.append("%s\t%s%s" % (w, c, MARK_DEL))
+        elif a == PIN:
+            lines.append("%s\t%s%s" % (w, c, MARK_PIN))
+        else:
+            lines.append("%s\t%s" % (w, c))
+    body = ("\n".join(lines) + "\n") if lines else ""
+    return b"\xef\xbb\xbf" + body.encode("utf-8")
+
+
+def write_phone(path: str, entries: Dict[Tuple[str, str], str], dry_run: bool = False) -> Tuple[int, bytes]:
+    """按 词条\\t编码 写回，保留 BOM，LF 行尾，返回 (条数, 序列化字节)。"""
+    payload = format_phone_bytes(entries)
+    if not dry_run:
+        write_bytes_atomic(path, payload)
+    return len(entries), payload
+
+
+# ---------------------------------------------------------------- PC 端读写
+#
+# user.dict.yaml  : 表头 --- 到 ...，正文 编码<TAB>词条<TAB>权重
+# shadow.dict.yaml: 表头 --- 到 ...，正文 编码<TAB>词条<TAB>动作<TAB>位置<TAB>候选号
+
+def split_header(text: str) -> Tuple[List[str], List[str]]:
+    """把文件拆成 (表头行列表, 正文行列表)。"""
     lines = text.splitlines()
     start = end = None
     for i, ln in enumerate(lines):
@@ -571,93 +856,109 @@ def split_header(text):
     return lines[: end + 1], lines[end + 1:]
 
 
-def read_pc_user(path):
-    entries = {}
-    if not os.path.exists(path):
-        return entries, USER_HEADER_DEFAULT, {"exists": False}
-    text, _ = read_text(path)
-    header, body = split_header(text)
-    for ln in body:
-        if not ln.strip() or ln.lstrip().startswith("#"):
-            continue
-        parts = ln.split("\t")
-        if len(parts) < 2:
-            continue
-        code = unesc(parts[0].strip())
-        word = unesc(parts[1].strip())
-        if word and code:
-            entries[(word, code)] = ADD
-    return entries, (header or USER_HEADER_DEFAULT), {"exists": True}
-
-
-def read_pc_shadow(path):
-    """返回 {(word, code): (action, position)}"""
-    out = {}
-    if not os.path.exists(path):
-        return out, SHADOW_HEADER_DEFAULT
-    text, _ = read_text(path)
-    header, body = split_header(text)
-    cols = ["code", "text", "action", "position", "cand_id"]
+def _parse_columns(header: List[str], default_cols: List[str]) -> List[str]:
     for ln in header:
         s = ln.strip()
         if s.startswith("columns:"):
             raw = s.split(":", 1)[1].strip().strip("[]")
             parsed = [x.strip() for x in raw.split(",") if x.strip()]
             if parsed:
-                cols = parsed
+                return parsed
             break
+    return list(default_cols)
+
+
+def read_pc_user(path: str) -> Tuple[Dict[Tuple[str, str], str], List[str], Dict]:
+    """返回 ({(word, code): weight_str}, header_lines, meta)。"""
+    entries: Dict[Tuple[str, str], str] = {}
+    if not path or not os.path.exists(path):
+        return entries, list(USER_HEADER_DEFAULT), {"exists": False}
+    text, _ = read_text(path)
+    header, body = split_header(text)
+    cols = _parse_columns(header, ["code", "text", "weight"])
     for ln in body:
         if not ln.strip() or ln.lstrip().startswith("#"):
             continue
         parts = ln.split("\t")
-        row = {}
-        for i, name in enumerate(cols):
-            row[name] = unesc(parts[i].strip()) if i < len(parts) else ""
+        if len(parts) < 2:
+            continue
+        row = {name: unesc(parts[i].strip()) if i < len(parts) else "" for i, name in enumerate(cols)}
+        code = row.get("code", "")
+        word = row.get("text", "")
+        weight = row.get("weight", "")
+        if word and code:
+            entries[(word, code)] = weight
+    return entries, (header or list(USER_HEADER_DEFAULT)), {"exists": True}
+
+
+def read_pc_shadow(path: str) -> Tuple[Dict[Tuple[str, str], ShadowEntry], List[str]]:
+    """返回 ({(word, code): ShadowEntry}, header_lines)，完整保留 position（含 0）与 cand_id。"""
+    out: Dict[Tuple[str, str], ShadowEntry] = {}
+    if not path or not os.path.exists(path):
+        return out, list(SHADOW_HEADER_DEFAULT)
+    text, _ = read_text(path)
+    header, body = split_header(text)
+    cols = _parse_columns(header, ["code", "text", "action", "position", "cand_id"])
+    for ln in body:
+        if not ln.strip() or ln.lstrip().startswith("#"):
+            continue
+        parts = ln.split("\t")
+        row = {name: unesc(parts[i].strip()) if i < len(parts) else "" for i, name in enumerate(cols)}
         code, word = row.get("code", ""), row.get("text", "")
         act = row.get("action", "").strip()
         act = PC_ACTIONS.get(act, act)
         if not word or not code or act not in (DEL, PIN):
             continue
-        pos = row.get("position", "").strip()
-        out[(word, code)] = (act, int(pos) if pos.isdigit() else 1)
-    return out, (header or SHADOW_HEADER_DEFAULT)
-
-
-def write_pc_user(path, header, adds, dry_run=False):
-    body = []
-    for (w, c) in sorted(adds, key=lambda k: (k[1], k[0])):
-        body.append("%s\t%s\t" % (esc(c), esc(w)))
-    text = "\n".join([h.rstrip("\n") for h in header] + body) + "\n"
-    if dry_run:
-        return len(body)
-    with open(path, "w", encoding="utf-8", newline="\n") as f:
-        f.write(text)
-    return len(body)
-
-
-def write_pc_shadow(path, header, items, dry_run=False):
-    """items: {(word, code): (action, position)}"""
-    body = []
-    for (w, c), (a, pos) in sorted(items.items(), key=lambda kv: (kv[0][1], kv[0][0])):
-        if a == PIN:
-            body.append("%s\t%s\tpin\t%d\t" % (esc(c), esc(w), int(pos)))
+        pos_s = row.get("position", "").strip()
+        cand_id = row.get("cand_id", "").strip()
+        if act == PIN:
+            pos: Optional[int] = int(pos_s) if pos_s.isdigit() else DEFAULT_PIN_POS
         else:
-            body.append("%s\t%s\t%s\t\t" % (esc(c), esc(w), PC_DEL))
-    text = "\n".join([h.rstrip("\n") for h in header] + body) + "\n"
-    if dry_run:
-        return len(body)
-    with open(path, "w", encoding="utf-8", newline="\n") as f:
-        f.write(text)
-    return len(body)
+            pos = None
+        out[(word, code)] = ShadowEntry(action=act, position=pos, cand_id=cand_id)
+    return out, (header or list(SHADOW_HEADER_DEFAULT))
+
+
+def format_pc_user(header: List[str], entries: Dict[Tuple[str, str], str]) -> str:
+    body: List[str] = []
+    for (w, c), weight in sorted(entries.items(), key=lambda kv: (kv[0][1], kv[0][0])):
+        w_out = weight if weight != "" else "0"
+        body.append("%s\t%s\t%s" % (esc(c), esc(w), esc(w_out)))
+    return "\n".join([h.rstrip("\r\n") for h in header] + body) + "\n"
+
+
+def format_pc_shadow(header: List[str], items: Dict[Tuple[str, str], ShadowEntry]) -> str:
+    body: List[str] = []
+    for (w, c), entry in sorted(items.items(), key=lambda kv: (kv[0][1], kv[0][0])):
+        if entry.action == PIN:
+            pos = DEFAULT_PIN_POS if entry.position is None else int(entry.position)
+            body.append("%s\t%s\tpin\t%d\t%s" % (esc(c), esc(w), pos, esc(entry.cand_id)))
+        else:
+            body.append("%s\t%s\t%s\t\t%s" % (esc(c), esc(w), PC_DEL, esc(entry.cand_id)))
+    return "\n".join([h.rstrip("\r\n") for h in header] + body) + "\n"
+
+
+def write_pc_user(path: str, header: List[str], entries: Dict[Tuple[str, str], str], dry_run: bool = False) -> int:
+    text = format_pc_user(header, entries)
+    if not dry_run:
+        write_text_atomic(path, text)
+    return len(entries)
+
+
+def write_pc_shadow(path: str, header: List[str], items: Dict[Tuple[str, str], ShadowEntry], dry_run: bool = False) -> int:
+    text = format_pc_shadow(header, items)
+    if not dry_run:
+        write_text_atomic(path, text)
+    return len(items)
 
 
 # ---------------------------------------------------------------- 热生效
 
-WIND_EXE = os.path.join(PC_ROOT, "wind_input.exe")
-
-
-def build_winddict(text_user, text_shadow):
-    """把两段磁盘内容拼成 WindDict 导入文件（shadow 的 delete 要写成 del 才被导入器接受）"""
+def build_winddict(
+    user_entries: Dict[Tuple[str, str], str],
+    shadow_entries: Dict[Tuple[str, str], ShadowEntry],
+) -> str:
+    """根据内存结构直接生成 WindDict 导入文件（避免重复解析表头/注释）。"""
     out = [
         "# WindInput 用户数据文件",
         "wind_dict:",
@@ -673,49 +974,48 @@ def build_winddict(text_user, text_shadow):
         "",
         "--- !words",
     ]
-    for ln in text_user.splitlines():
-        p = ln.split("\t")
-        if len(p) < 2:
-            continue
-        out.append("%s\t%s\t%s" % (p[0], p[1], p[2] if len(p) > 2 and p[2] else "0"))
+    for (w, c), weight in sorted(user_entries.items(), key=lambda kv: (kv[0][1], kv[0][0])):
+        w_out = weight if weight != "" else "0"
+        out.append("%s\t%s\t%s\t" % (esc(c), esc(w), esc(w_out)))
     out.append("--- !shadow")
-    for ln in text_shadow.splitlines():
-        p = ln.split("\t")
-        if len(p) < 3:
-            continue
-        act = PC_ACTIONS.get(p[2].strip(), p[2].strip())
-        act = "del" if act == DEL else act
-        pos = p[3] if len(p) > 3 and p[3].strip() else ""
-        out.append("%s\t%s\t%s\t%s\t" % (act, p[0], p[1], pos))
+    for (w, c), entry in sorted(shadow_entries.items(), key=lambda kv: (kv[0][1], kv[0][0])):
+        act = "del" if entry.action == DEL else entry.action
+        pos = "" if entry.action != PIN else str(DEFAULT_PIN_POS if entry.position is None else int(entry.position))
+        out.append("%s\t%s\t%s\t%s\t%s" % (act, esc(c), esc(w), pos, esc(entry.cand_id)))
     return "\n".join(out) + "\n"
 
 
-def apply_pc(out, dry_run=False):
-    """让服务立刻重载词库（不用重启）：走 CLI dict import --replace"""
-    import subprocess
-    import tempfile
-
-    if not os.path.exists(WIND_EXE):
+def apply_pc(
+    cfg: SyncConfig,
+    user_entries: Dict[Tuple[str, str], str],
+    shadow_entries: Dict[Tuple[str, str], ShadowEntry],
+    out: List[str],
+    dry_run: bool = False,
+) -> bool:
+    """让服务立刻重载词库（不用重启）：走 CLI dict import --replace。"""
+    if not cfg.wind_exe or not os.path.exists(cfg.wind_exe):
         log("  [热生效] 找不到 wind_input.exe，跳过", out)
         return False
-    user_text = read_text(PC_USER)[0] if os.path.exists(PC_USER) else ""
-    shadow_text = read_text(PC_SHADOW)[0] if os.path.exists(PC_SHADOW) else ""
-    payload = build_winddict(user_text, shadow_text)
+    payload = build_winddict(user_entries, shadow_entries)
     if dry_run:
         log("  [热生效] (dry-run) 将调用 dict import --replace", out)
         return True
-    fd, tmp = tempfile.mkstemp(suffix=".yaml", dir=os.path.dirname(os.path.abspath(__file__)))
+    fd, tmp = tempfile.mkstemp(prefix="flypy-import-", suffix=".yaml")
     os.close(fd)
     try:
-        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
-            f.write(payload)
-        r = subprocess.run([WIND_EXE, "dict", "import", "flypy", tmp, "--replace",
-                            "--sections", "userWords,shadow"],
-                           capture_output=True, timeout=60)
+        write_text_atomic(tmp, payload)
+        r = subprocess.run(
+            [cfg.wind_exe, "dict", "import", "flypy", tmp, "--replace", "--sections", "userWords,shadow"],
+            capture_output=True,
+            timeout=60,
+        )
         if r.returncode == 0:
             log("  [热生效] 已让输入法立即重载（无需重启）", out)
             return True
+        detail = (r.stderr or r.stdout or b"").decode("utf-8", errors="replace").strip()
         log("  [热生效] 失败 rc=%d，请手动重启服务或下次唤出候选窗再试" % r.returncode, out)
+        if detail:
+            log("  [热生效] 输出: %s" % detail[:300], out)
         return False
     except Exception as e:
         log("  [热生效] 异常: %s" % e, out)
@@ -727,305 +1027,457 @@ def apply_pc(out, dry_run=False):
             pass
 
 
-# ---------------------------------------------------------------- 动作
+# ---------------------------------------------------------------- 合并与动作
 
-
-def collect_phone(with_auto=True, src_dir=None):
-    d = src_dir or PHONE_SRC_DIR
-    names = _phone_file_list()
-    if not with_auto:
-        names = [n for n in names if n != PHONE_AUTO_NAME]
-    info = {"files": {}, "merged": {}, "auto": {}, "manual": {}, "extras": {}}
+def collect_phone(cfg: SyncConfig, src_dir: Optional[str] = None) -> Dict:
+    d = src_dir or cfg.phone_dir
+    names = list(cfg.phone_files)
+    info: Dict = {"files": {}, "merged": {}, "auto": {}, "manual": {}, "extras": {}}
     for name in names:
-        entries, meta = read_phone(os.path.join(d, name))
+        entries, meta = read_phone(os.path.join(d, name) if d else "")
         info["files"][name] = (entries, meta)
-    merged = {}
-    rank = {ADD: 0, PIN: 1, DEL: 2}
+    merged: Dict[Tuple[str, str], str] = {}
     for name in names:
         entries = info["files"][name][0]
         for k, v in entries.items():
-            if k not in merged or rank.get(v, 0) > rank.get(merged[k], 0):
+            if k not in merged or ACTION_RANK.get(v, 0) > ACTION_RANK.get(merged[k], 0):
                 merged[k] = v
     info["merged"] = merged
-    info["auto"] = info["files"].get(PHONE_AUTO_NAME, ({}, {}))[0]
-    info["manual"] = info["files"].get(PHONE_USER_NAME, ({}, {}))[0]
-    info["extras"] = {n: info["files"][n] for n in names
-                      if n not in (PHONE_USER_NAME, PHONE_AUTO_NAME)}
+    info["auto"] = info["files"].get(cfg.phone_auto_name, ({}, {}))[0]
+    info["manual"] = info["files"].get(cfg.phone_user_name, ({}, {}))[0]
+    info["extras"] = {
+        n: info["files"][n] for n in names
+        if n not in (cfg.phone_user_name, cfg.phone_auto_name)
+    }
     return info
 
 
-def cmd_status(args, out):
-    phone = collect_phone(not args.no_auto, args._src_dir)
-    pc_adds, _, _ = read_pc_user(PC_USER)
-    pc_shadow, _ = read_pc_shadow(PC_SHADOW)
+def compute_pull_merge(
+    ph: Dict[Tuple[str, str], str],
+    pc_adds: Dict[Tuple[str, str], str],
+    pc_shadow: Dict[Tuple[str, str], ShadowEntry],
+    default_pin_pos: int = DEFAULT_PIN_POS,
+) -> Tuple[Dict[Tuple[str, str], str], Dict[Tuple[str, str], ShadowEntry], List[Tuple[str, str]]]:
+    """纯函数计算 pull 合并结果，返回 (merged_adds, merged_shadow, conflicts)。
+
+    - 保留 PC 原有词条的 weight
+    - 保留 PC 已有 pin 的 position 与 cand_id（避免把 position=0 覆盖成 1）
+    - 记录 PC delete 与手机 add/pin 的冲突，便于日志提醒
+    """
+    merged_adds = dict(pc_adds)
+    merged_shadow = dict(pc_shadow)
+    conflicts: List[Tuple[str, str]] = []
+
+    for k, act in ph.items():
+        if act in (ADD, PIN):
+            if k not in merged_adds:
+                merged_adds[k] = "0"
+            if act == PIN:
+                existing = merged_shadow.get(k)
+                if existing is not None and existing.action == PIN:
+                    # 保留 PC 已设置的 position / cand_id
+                    pass
+                else:
+                    merged_shadow[k] = ShadowEntry(action=PIN, position=default_pin_pos)
+            elif k in merged_shadow and merged_shadow[k].action == DEL:
+                # PC 已删、手机仍为加词：保留 PC 删词并记录冲突提示
+                conflicts.append(k)
+        elif act == DEL:
+            merged_adds.pop(k, None)
+            existing = merged_shadow.get(k)
+            cand_id = existing.cand_id if existing is not None else ""
+            merged_shadow[k] = ShadowEntry(action=DEL, position=None, cand_id=cand_id)
+
+    # shadow 里标记为 del 的不该同时存在于 user.dict.yaml
+    for k, entry in merged_shadow.items():
+        if entry.action == DEL:
+            merged_adds.pop(k, None)
+
+    return merged_adds, merged_shadow, conflicts
+
+
+def compute_push_entries(
+    pc_adds: Dict[Tuple[str, str], str],
+    pc_shadow: Dict[Tuple[str, str], ShadowEntry],
+    ph: Dict[Tuple[str, str], str],
+) -> Dict[Tuple[str, str], str]:
+    """纯函数计算需要导出到 pc词库.txt 的增量词条。"""
+    allexp: Dict[Tuple[str, str], str] = {}
+    # 1) 加词：手机端完全没有该词才推
+    for k in pc_adds:
+        if k not in ph:
+            allexp[k] = ADD
+    # 2) 删词：手机端还没删的才推
+    for k, entry in pc_shadow.items():
+        if entry.action == DEL and ph.get(k) != DEL:
+            allexp[k] = DEL
+    # 3) 置顶：手机端还不是 #固 的才推
+    for k, entry in pc_shadow.items():
+        if entry.action == PIN and ph.get(k) != PIN:
+            allexp[k] = PIN
+    return allexp
+
+
+def cmd_status(
+    cfg: SyncConfig,
+    src_dir: Optional[str],
+    out: List[str],
+    verbose: bool = False,
+    detail_out: Optional[List[str]] = None,
+) -> int:
+    phone = collect_phone(cfg, src_dir)
+    pc_adds, _, _ = read_pc_user(cfg.pc_user)
+    pc_shadow, _ = read_pc_shadow(cfg.pc_shadow)
 
     ph = phone["merged"]
     ph_add = sum(1 for v in ph.values() if v == ADD)
     ph_del = sum(1 for v in ph.values() if v == DEL)
     ph_pin = sum(1 for v in ph.values() if v == PIN)
-    pc_pin = sum(1 for v, _ in pc_shadow.values() if v == PIN)
-    pc_del = sum(1 for v, _ in pc_shadow.values() if v == DEL)
+    pc_pin = sum(1 for e in pc_shadow.values() if e.action == PIN)
+    pc_del = sum(1 for e in pc_shadow.values() if e.action == DEL)
 
-    log("=== 手机端 (%s) ===" % (args._src_dir or PHONE_DIR), out)
+    pc_dict_path = os.path.join(src_dir, PC_DICT_FILENAME) if src_dir else cfg.phone_pc
+    log("=== 手机端 (%s) ===" % (src_dir or cfg.phone_dir), out)
     for name, (entries, meta) in phone["files"].items():
         note = "" if meta.get("exists", True) else "  (文件不存在，跳过)"
         log("  %s: %d 条%s" % (name, len(entries), note), out)
     log("  加词 %d / 删词 %d / 首选 %d" % (ph_add, ph_del, ph_pin), out)
-    log("  pc词库.txt: %s" % ("存在 %d 条" % len(read_phone(PHONE_PC)[0]) if os.path.exists(PHONE_PC) else "尚未创建"), out)
+    if pc_dict_path and os.path.exists(pc_dict_path):
+        log("  %s: 存在 %d 条" % (PC_DICT_FILENAME, len(read_phone(pc_dict_path)[0])), out)
+    else:
+        log("  %s: 尚未创建" % PC_DICT_FILENAME, out)
 
-    log("=== PC 端 (%s) ===" % PC_DATA, out)
+    log("=== PC 端 (%s) ===" % cfg.pc_data, out)
     log("  user.dict.yaml  : %d 条加词" % len(pc_adds), out)
-    log("  shadow.dict.yaml: %s" % (("%d 条（固定 %d / 隐藏 %d）" % (len(pc_shadow), pc_pin, pc_del))
-                                    if os.path.exists(PC_SHADOW) else "尚未创建"), out)
+    log(
+        "  shadow.dict.yaml: %s"
+        % (
+            "%d 条（固定 %d / 隐藏 %d）" % (len(pc_shadow), pc_pin, pc_del)
+            if os.path.exists(cfg.pc_shadow)
+            else "尚未创建"
+        ),
+        out,
+    )
 
-    only_phone = sorted(set(ph) - set(pc_adds) - set(pc_shadow))
-    only_pc = sorted(set(pc_adds) - set(ph))
+    # 准确计算双向待同步差异
+    merged_adds, merged_shadow, _ = compute_pull_merge(ph, pc_adds, pc_shadow, cfg.default_pin_pos)
+    pull_add_diff = sorted(set(merged_adds) - set(pc_adds))
+    pull_rm_diff = sorted(set(pc_adds) - set(merged_adds))
+    pull_shadow_diff = sorted(
+        k for k, e in merged_shadow.items()
+        if k not in pc_shadow or pc_shadow[k].action != e.action
+    )
+    pull_changes = sorted(set(pull_add_diff) | set(pull_rm_diff) | set(pull_shadow_diff))
+    push_entries = compute_push_entries(pc_adds, pc_shadow, ph)
+
     log("=== 差异 ===", out)
-    log("  仅在手机端 (需要 pull 进 PC): %d 条" % len(only_phone), out)
-    log("  仅在 PC 端 (需要 push 到手机): %d 条" % len(only_pc), out)
+    log("  手机 -> PC (需要 pull): %d 项变更（新增 %d / 移除 %d / shadow 变更 %d）"
+        % (len(pull_changes), len(pull_add_diff), len(pull_rm_diff), len(pull_shadow_diff)), out)
+    log("  PC -> 手机 (需要 push): %d 条（加 %d / 删 %d / 固 %d）"
+        % (
+            len(push_entries),
+            sum(1 for v in push_entries.values() if v == ADD),
+            sum(1 for v in push_entries.values() if v == DEL),
+            sum(1 for v in push_entries.values() if v == PIN),
+        ), out)
 
-    if out is not None:
-        if only_phone:
-            log("\n-- 仅在手机端 --", out)
-            for (w, c) in only_phone:
-                log("  %s\t%s\t%s" % (w, c, ph[(w, c)]), out)
-        if only_pc:
-            log("\n-- 仅在 PC 端 --", out)
-            for (w, c) in only_pc[:400]:
-                log("  %s\t%s" % (w, c), out)
+    details: List[str] = []
+    if pull_changes:
+        details.append("\n-- 手机 -> PC 待同步 --")
+        for (w, c) in pull_changes:
+            details.append("  %s\t%s\t%s" % (w, c, ph.get((w, c), "")))
+    if push_entries:
+        details.append("\n-- PC -> 手机 待导出 --")
+        for (w, c) in sorted(push_entries, key=lambda k: (k[1], k[0]))[:400]:
+            details.append("  %s\t%s\t%s" % (w, c, push_entries[(w, c)]))
+
+    if verbose:
+        for line in details:
+            log(line, out)
+    elif detail_out is not None:
+        detail_out.extend(details)
     return 0
 
 
-def cmd_pull(args, out):
-    """手机 -> PC"""
-    phone = collect_phone(not args.no_auto, args._src_dir)
+def cmd_pull(
+    cfg: SyncConfig,
+    src_dir: Optional[str],
+    out: List[str],
+    backup_mgr: BackupManager,
+    dry_run: bool = False,
+    no_backup: bool = False,
+) -> int:
+    """手机 -> PC。"""
+    phone = collect_phone(cfg, src_dir)
     ph = phone["merged"]
-    pc_adds, header_u, _ = read_pc_user(PC_USER)
-    pc_shadow, header_s = read_pc_shadow(PC_SHADOW)
+    pc_adds, header_u, meta_u = read_pc_user(cfg.pc_user)
+    pc_shadow, header_s = read_pc_shadow(cfg.pc_shadow)
 
-    # 手机端的 删/固 一律落到 shadow；加词落到 user.dict.yaml
-    # 注意：手机端的 #固 语义是「加词并固定为首选」，所以它同时要进 user.dict.yaml，
-    # 否则 PC 端 pin 规则会指向一个根本不存在的词条，打不出来。
-    new_adds = {k for k, v in ph.items() if v in (ADD, PIN)}
-    new_shadow = {k: (v, 1) for k, v in ph.items() if v in (DEL, PIN)}
-
-    # 合并：PC 里已有的保留，手机端的覆盖
-    merged_adds = set(pc_adds) | new_adds
-    # 被手机端删掉的词，同时从 user.dict.yaml 摘掉，避免继续参与候选
-    for k, (a, _p) in new_shadow.items():
-        if a == DEL and k in merged_adds:
-            merged_adds.discard(k)
-    merged_shadow = dict(pc_shadow)
-    merged_shadow.update(new_shadow)
-    # shadow 里标记为 del 的不该同时存在于 user.dict.yaml
-    for k, (a, _p) in merged_shadow.items():
-        if a == DEL:
-            merged_adds.discard(k)
+    merged_adds, merged_shadow, conflicts = compute_pull_merge(
+        ph, pc_adds, pc_shadow, cfg.default_pin_pos
+    )
+    user_changed = (merged_adds != pc_adds) or (not meta_u.get("exists") and bool(merged_adds))
+    shadow_changed = (merged_shadow != pc_shadow) or (
+        not os.path.exists(cfg.pc_shadow) and bool(merged_shadow)
+    )
 
     log("[pull] 手机 -> PC", out)
-    log("  手机端总词条 %d（加 %d / 删 %d / 固 %d）"
-        % (len(ph), len(new_adds),
-           sum(1 for v in ph.values() if v == DEL),
-           sum(1 for v in ph.values() if v == PIN)), out)
+    log(
+        "  手机端总词条 %d（加 %d / 删 %d / 固 %d）"
+        % (
+            len(ph),
+            sum(1 for v in ph.values() if v in (ADD, PIN)),
+            sum(1 for v in ph.values() if v == DEL),
+            sum(1 for v in ph.values() if v == PIN),
+        ),
+        out,
+    )
     log("  user.dict.yaml   : %d -> %d" % (len(pc_adds), len(merged_adds)), out)
     log("  shadow.dict.yaml : %d -> %d" % (len(pc_shadow), len(merged_shadow)), out)
+    if conflicts:
+        sample = "、".join("%s(%s)" % (w, c) for w, c in sorted(conflicts)[:5])
+        more = " 等 %d 条" % len(conflicts) if len(conflicts) > 5 else ""
+        log("  [提示] 发现 %d 条冲突（PC 端已删但手机端仍为加词，已保留 PC 端删除）：%s%s"
+            % (len(conflicts), sample, more), out)
 
-    if not args.dry_run:
-        if not args.no_backup:
-            for p in (PC_USER, PC_SHADOW):
-                b = backup(p)
-                if b:
-                    log("  已备份 -> %s" % b, out)
-        write_pc_user(PC_USER, header_u, merged_adds)
-        if merged_shadow:
-            write_pc_shadow(PC_SHADOW, header_s, merged_shadow)
-        apply_pc(out)
-    else:
-        write_pc_user(PC_USER, header_u, merged_adds, dry_run=True)
-        write_pc_shadow(PC_SHADOW, header_s, merged_shadow, dry_run=True)
+    if not user_changed and not shadow_changed:
+        log("  (PC 端无变更，跳过写入与热生效)", out)
+        return 0
 
-    if args.dry_run:
+    if dry_run:
         log("  (dry-run，未写入)", out)
-    else:
-        log("  完成。", out)
+        return 0
+
+    if not no_backup:
+        if user_changed:
+            b = backup_mgr.backup_file(cfg.pc_user)
+            if b:
+                log("  已备份 -> %s" % b, out)
+        if shadow_changed:
+            b = backup_mgr.backup_file(cfg.pc_shadow)
+            if b:
+                log("  已备份 -> %s" % b, out)
+
+    if user_changed:
+        write_pc_user(cfg.pc_user, header_u, merged_adds)
+    if shadow_changed:
+        if merged_shadow or os.path.exists(cfg.pc_shadow):
+            write_pc_shadow(cfg.pc_shadow, header_s, merged_shadow)
+
+    apply_pc(cfg, merged_adds, merged_shadow, out)
+    log("  完成。", out)
     return 0
 
 
-def cmd_push(args, out):
-    """PC -> 手机（写入 pc词库.txt，手机端作为辅助词库加载）"""
-    pc_adds, _, _ = read_pc_user(PC_USER)
-    pc_shadow, _ = read_pc_shadow(PC_SHADOW)
-    phone = collect_phone(not args.no_auto, args._src_dir)
-    on_phone = set(phone["merged"])
-    # 手机端每个词条的状态：add / pin / del；没有该词则为 None
-    phone_act = dict(phone["merged"])
+def cmd_push(
+    cfg: SyncConfig,
+    src_dir: Optional[str],
+    out: List[str],
+    backup_mgr: BackupManager,
+    target_path: Optional[str] = None,
+    remote_out: bool = False,
+    prev_remote_bytes: Optional[bytes] = None,
+    dry_run: bool = False,
+    no_backup: bool = False,
+) -> Tuple[int, bool]:
+    """PC -> 手机（写入 pc词库.txt）。返回 (rc, changed)。"""
+    pc_adds, _, _ = read_pc_user(cfg.pc_user)
+    pc_shadow, _ = read_pc_shadow(cfg.pc_shadow)
+    phone = collect_phone(cfg, src_dir)
+    ph = phone["merged"]
 
-    allexp = {}
-    # 1) 加词：手机端完全没有该词才推
-    for (w, c) in pc_adds:
-        if (w, c) not in on_phone:
-            allexp[(w, c)] = ADD
-    # 2) 删词：手机端还没删的才推（手机端已 #删 的跳过，避免重复）
-    for (w, c), (act, _pos) in pc_shadow.items():
-        if act != DEL:
-            continue
-        if phone_act.get((w, c)) != DEL:
-            allexp[(w, c)] = DEL
-    # 3) 置顶：手机端还不是 #固 的才推
-    for (w, c), (act, _pos) in pc_shadow.items():
-        if act != PIN:
-            continue
-        if phone_act.get((w, c)) != PIN:
-            allexp[(w, c)] = PIN
-
+    allexp = compute_push_entries(pc_adds, pc_shadow, ph)
     n_add = sum(1 for v in allexp.values() if v == ADD)
     n_del = sum(1 for v in allexp.values() if v == DEL)
     n_pin = sum(1 for v in allexp.values() if v == PIN)
 
-    log("[push] PC -> 手机 (pc词库.txt)", out)
-    log("  PC 端加词 %d 条 / 删除 %d 条 / 置顶 %d 条"
-        % (len(pc_adds),
-           sum(1 for a, _p in pc_shadow.values() if a == DEL),
-           sum(1 for a, _p in pc_shadow.values() if a == PIN)), out)
-    log("  手机端已有 %d 条（已在手机端的不重复导出）" % len(on_phone), out)
-    log("  本次写入 pc词库.txt: %d 条（加 %d / 删 %d / 固 %d）"
-        % (len(allexp), n_add, n_del, n_pin), out)
+    log("[push] PC -> 手机 (%s)" % PC_DICT_FILENAME, out)
+    log(
+        "  PC 端加词 %d 条 / 删除 %d 条 / 置顶 %d 条"
+        % (
+            len(pc_adds),
+            sum(1 for e in pc_shadow.values() if e.action == DEL),
+            sum(1 for e in pc_shadow.values() if e.action == PIN),
+        ),
+        out,
+    )
+    log("  手机端已有 %d 条（已在手机端的不重复导出）" % len(ph), out)
+    log("  本次导出 %s: %d 条（加 %d / 删 %d / 固 %d）" % (PC_DICT_FILENAME, len(allexp), n_add, n_del, n_pin), out)
 
-    target = getattr(args, "_out_pc", None) or PHONE_PC
-    if not args.dry_run:
-        if not args.no_backup and os.path.exists(PHONE_PC):
-            b = backup(PHONE_PC)
-            if b:
-                log("  已备份 -> %s" % b, out)
-        write_phone(target, allexp)
-    else:
-        write_phone(target, allexp, dry_run=True)
+    target = target_path or cfg.phone_pc
+    new_bytes = format_phone_bytes(allexp)
 
-    if args.dry_run:
+    # 判断是否与当前已存在文件一致（云端模式与云端旧版比，本地模式与本地文件比）
+    prev_bytes: Optional[bytes] = None
+    if remote_out:
+        prev_bytes = prev_remote_bytes
+    elif target and os.path.exists(target):
+        try:
+            with open(target, "rb") as f:
+                prev_bytes = f.read()
+        except OSError:
+            prev_bytes = None
+
+    if prev_bytes is not None and prev_bytes == new_bytes:
+        log("  (%s 无变更，跳过写入%s)" % (PC_DICT_FILENAME, "与上传" if remote_out else ""), out)
+        return 0, False
+
+    if dry_run:
         log("  (dry-run，未写入)", out)
-    else:
-        if getattr(args, "_remote_out", False):
-            log("  完成。", out)
+        return 0, True
+
+    if not no_backup:
+        if remote_out:
+            b = backup_mgr.backup_bytes(PC_DICT_FILENAME, prev_remote_bytes)
         else:
-            log("  完成。把 pc词库.txt 交给坚果云自动上传即可。", out)
-    return 0
+            b = backup_mgr.backup_file(target)
+        if b:
+            log("  已备份 -> %s" % b, out)
+
+    write_phone(target, allexp)
+    if remote_out:
+        log("  完成。", out)
+    else:
+        log("  完成。把 %s 交给坚果云自动上传即可。" % PC_DICT_FILENAME, out)
+    return 0, True
+
+
+# ---------------------------------------------------------------- 日志文件辅助
+
+def _write_log_dir(log_dir: str, run_stamp: str, lines: List[str], keep: int = 30) -> str:
+    os.makedirs(log_dir, exist_ok=True)
+    log_path = os.path.join(log_dir, "sync-%s.log" % run_stamp)
+    write_text_atomic(log_path, "\n".join(lines) + "\n")
+    write_text_atomic(os.path.join(log_dir, "last-report.txt"), "\n".join(lines) + "\n")
+    if keep > 0:
+        logs = sorted(
+            (f for f in os.listdir(log_dir) if f.startswith("sync-") and f.endswith(".log")),
+            reverse=True,
+        )
+        for old in logs[keep:]:
+            try:
+                os.remove(os.path.join(log_dir, old))
+            except OSError:
+                pass
+    return log_path
 
 
 # ---------------------------------------------------------------- 入口
 
+def build_arg_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(description="小鹤音形双端词库同步工具（安卓端 <-> 清风便携版 PC 端）")
+    ap.add_argument("action", nargs="?", default="status", choices=["status", "pull", "push", "sync"])
+    ap.add_argument("--dry-run", action="store_true", help="只报告，不写入本地/不上传云端")
+    ap.add_argument("--no-backup", action="store_true", help="跳过写前备份")
+    ap.add_argument("--no-auto", action="store_true", help="忽略手机端自动词库")
+    ap.add_argument("--report", default=None, help="把同步报告写入 UTF-8 文件")
+    ap.add_argument("--log-dir", default=None, help="把日志写入该目录并自动轮转保留最近 30 份")
+    ap.add_argument("-v", "--verbose", action="store_true", help="status 时在终端输出详细差异清单")
+    ap.add_argument("--remote", action="store_true", help="走 WebDAV 直连云端（不依赖坚果云客户端）")
+    ap.add_argument("--ini", default=None, help="指定 ime.android.ini 路径")
+    ap.add_argument(
+        "--extra-file",
+        action="append",
+        default=[],
+        help="额外要同步的手机端词库文件名，可重复；也可用环境变量 FLYPY_PHONE_EXTRA_FILES（逗号分隔）",
+    )
+    return ap
 
-def main():
-    ap = argparse.ArgumentParser(add_help=True)
-    ap.add_argument("action", nargs="?", default="status",
-                    choices=["status", "pull", "push", "sync"])
-    ap.add_argument("--dry-run", action="store_true")
-    ap.add_argument("--no-backup", action="store_true")
-    ap.add_argument("--no-auto", action="store_true")
-    ap.add_argument("--report", default=None)
-    ap.add_argument("--remote", action="store_true",
-                    help="走 WebDAV 直连云端（不依赖坚果云客户端，读到的一定是最新版本）")
-    ap.add_argument("--ini", default=None, help="指定 ime.android.ini 路径（读 WebDAV 账号）")
-    ap.add_argument("--extra-file", action="append", default=[],
-                    help="额外要同步的手机端词库文件名，可重复；也可用环境变量 FLYPY_PHONE_EXTRA_FILES（逗号分隔）")
-    args = ap.parse_args()
-    global PHONE_EXTRA_FILES
-    extra = []
-    env_extra = os.environ.get("FLYPY_PHONE_EXTRA_FILES", "")
-    for part in env_extra.replace(";", ",").split(","):
-        if part.strip():
-            extra.append(part.strip())
-    for part in args.extra_file:
-        if part and part.strip():
-            extra.append(part.strip())
-    seen = set()
-    PHONE_EXTRA_FILES = []
-    for n in extra:
-        if n not in seen and n not in (PHONE_USER_NAME, PHONE_AUTO_NAME):
-            seen.add(n)
-            PHONE_EXTRA_FILES.append(n)
-    args._src_dir = None
-    args._cloud = None
-    args._out_pc = None
-    args._remote_out = False
 
-    # 手机端两个词库文件的名字以 ime.android.ini 的 sysuserpath / sysautowordpath 为准
-    ini_path = args.ini or WEBDAV_INI
-    apply_phone_filenames(*load_phone_filenames(ini_path))
+def main(argv: Optional[List[str]] = None) -> int:
+    ap = build_arg_parser()
+    args = ap.parse_args(argv)
+    cfg = resolve_config(args)
 
-    # 决定最终要同步的手机端词库文件清单：
-    # 显式清单（环境变量 FLYPY_PHONE_FILES > 脚本里的 PHONE_SYNC_FILES）优先；
-    # 否则用自动读取的 sysuserpath / sysautowordpath + --extra-file 追加。
-    global PHONE_FILES
-    explicit = []
-    env_files = os.environ.get("FLYPY_PHONE_FILES", "")
-    if env_files.strip():
-        explicit = [s.strip() for s in env_files.replace(";", ",").split(",") if s.strip()]
-    elif PHONE_SYNC_FILES:
-        for item in PHONE_SYNC_FILES:
-            for s in str(item).replace(";", ",").split(","):
-                if s.strip():
-                    explicit.append(s.strip())
-    if explicit:
-        PHONE_FILES = []
-        for n in explicit:
-            if n not in PHONE_FILES:
-                PHONE_FILES.append(n)
-    else:
-        auto = [PHONE_USER_NAME]
-        if not args.no_auto:
-            auto.append(PHONE_AUTO_NAME)
-        auto += list(PHONE_EXTRA_FILES)
-        PHONE_FILES = []
-        for n in auto:
-            if n not in PHONE_FILES:
-                PHONE_FILES.append(n)
+    if not cfg.pc_data or not os.path.isdir(cfg.pc_data):
+        sys.exit(
+            "找不到 PC 词库目录。请设置环境变量 FLYPY_PC_ROOT 指向清风便携版的 WindInput 目录，\n"
+            "或 FLYPY_PC_DATA 直接指向 userdata\\data\\flypy（也可运行 一键配置.bat）"
+        )
 
-    if not PC_DATA or not os.path.isdir(PC_DATA):
-        sys.exit("找不到 PC 词库目录。请设置环境变量 FLYPY_PC_ROOT 指向清风便携版的 WindInput 目录，\n"
-                 "或 FLYPY_PC_DATA 直接指向 userdata\\data\\flypy")
+    cloud: Optional[Cloud] = None
     if args.remote:
-        cfg = load_webdav(args.ini)
-        args._cloud = cfg
-    elif not PHONE_DIR or not os.path.isdir(PHONE_DIR):
-        sys.exit("找不到手机端词库目录。请设置环境变量 FLYPY_PHONE_DIR 指向坚果云同步的「小鹤音形」目录，\n"
-                 "或加 --remote --ini <ime.android.ini 路径> 走 WebDAV 直连")
+        webdav_cfg = load_webdav(cfg.webdav_ini, cfg.env)
+        cloud = Cloud(webdav_cfg, subdir=cfg.cloud_subdir)
+    elif not cfg.phone_dir or not os.path.isdir(cfg.phone_dir):
+        sys.exit(
+            "找不到手机端词库目录。请设置环境变量 FLYPY_PHONE_DIR 指向坚果云同步的「小鹤音形」目录，\n"
+            "或加 --remote --ini <ime.android.ini 路径> 走 WebDAV 直连"
+        )
 
-    out = []
+    run_stamp = stamp()
+    backup_mgr = BackupManager(root=cfg.backup_root, keep=cfg.backup_keep, run_stamp=run_stamp)
+    out: List[str] = []
+    detail_out: List[str] = []
     rc = 0
+    src_dir: Optional[str] = None
+    out_pc: Optional[str] = None
+    prev_remote_pc: Optional[bytes] = None
+    tmp_dry_dir: Optional[str] = None
 
-    # sync/pull 先把云端词库下载到缓存目录，后续一律读缓存，避免中途云端变化
-    if args.remote and args.action in ("pull", "sync", "status", "push"):
-        log("[云端] %s" % Cloud(args._cloud).base, out)
-        log("[提示] 手机端 WebDAV：upwhitefilter 需放行 %s；downwhitefilter 需放行 pc词库.txt"
-            % ", ".join(PHONE_FILES), out)
-        args._src_dir = cloud_pull_files(args._cloud, out, args.dry_run)
-        args._out_pc = os.path.join(args._src_dir, "pc词库.txt")
-        args._remote_out = True
-        if not args.dry_run:
+    try:
+        if args.remote and cloud is not None:
+            log("[云端] %s" % cloud.base, out)
+            log(
+                "[提示] 手机端 WebDAV：upwhitefilter 需放行 %s；downwhitefilter 需放行 %s"
+                % (", ".join(cfg.phone_files), PC_DICT_FILENAME),
+                out,
+            )
+            if args.dry_run:
+                tmp_dry_dir = tempfile.mkdtemp(prefix="flypy-dry-")
+                src_dir, prev_remote_pc = cloud_pull_files(cloud, cfg, out, dry_run=True, target_dir=tmp_dry_dir)
+            else:
+                src_dir, prev_remote_pc = cloud_pull_files(cloud, cfg, out, dry_run=False)
+            out_pc = os.path.join(src_dir, PC_DICT_FILENAME)
             log("", out)
 
-    if args.action == "status":
-        rc = cmd_status(args, out)
-    elif args.action == "pull":
-        rc = cmd_pull(args, out)
-    elif args.action == "push":
-        rc = cmd_push(args, out)
-    else:
-        rc = cmd_pull(args, out)
-        log("", out)
-        rc = cmd_push(args, out) or rc
+        push_changed = False
+        if args.action == "status":
+            rc = cmd_status(cfg, src_dir, out, verbose=args.verbose, detail_out=detail_out)
+        elif args.action == "pull":
+            rc = cmd_pull(cfg, src_dir, out, backup_mgr, dry_run=args.dry_run, no_backup=args.no_backup)
+        elif args.action == "push":
+            rc, push_changed = cmd_push(
+                cfg, src_dir, out, backup_mgr,
+                target_path=out_pc, remote_out=args.remote,
+                prev_remote_bytes=prev_remote_pc,
+                dry_run=args.dry_run, no_backup=args.no_backup,
+            )
+        else:
+            rc = cmd_pull(cfg, src_dir, out, backup_mgr, dry_run=args.dry_run, no_backup=args.no_backup)
+            log("", out)
+            rc_push, push_changed = cmd_push(
+                cfg, src_dir, out, backup_mgr,
+                target_path=out_pc, remote_out=args.remote,
+                prev_remote_bytes=prev_remote_pc,
+                dry_run=args.dry_run, no_backup=args.no_backup,
+            )
+            rc = rc_push or rc
 
-    # push 之后把文件直接传到云端
-    if args.remote and args.action in ("push", "sync"):
-        log("", out)
-        ok = cloud_push_file(args._cloud, args._out_pc or PHONE_PC, out, args.dry_run)
-        if not ok:
-            rc = 1
+        if args.remote and cloud is not None and args.action in ("push", "sync") and push_changed:
+            log("", out)
+            ok = cloud_push_file(cloud, out_pc or cfg.phone_pc, out, dry_run=args.dry_run)
+            if not ok:
+                rc = 1
 
+        if not args.dry_run and not args.no_backup:
+            pruned = backup_mgr.prune()
+            if pruned:
+                log("  [备份] 已清理 %d 份过期备份（保留最近 %d 份）" % (len(pruned), cfg.backup_keep), out)
+
+    except WebDAVError as e:
+        log("[错误] %s" % e, out)
+        rc = 1
+    finally:
+        if tmp_dry_dir:
+            shutil.rmtree(tmp_dry_dir, ignore_errors=True)
+
+    full_report = out + detail_out
     if args.report:
-        with open(args.report, "w", encoding="utf-8") as f:
-            f.write("\n".join(out) + "\n")
+        write_text_atomic(args.report, "\n".join(full_report) + "\n")
         print("report -> %s" % args.report)
+    if args.log_dir:
+        _write_log_dir(args.log_dir, run_stamp, full_report)
     return rc
 
 
